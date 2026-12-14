@@ -1,0 +1,6 @@
+# 本地缓存与装配目录，不入库
+/packages/
+/iso-root/
+/.cache/
+/windows/*.exe
+/windows/msi/

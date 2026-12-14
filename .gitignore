@@ -1,0 +1,8 @@
+.DS_Store
+/bin/
+/qemu-manager
+/tmp/
+/dist/
+/.zcode/
+# 本地代码签名证书与私钥，绝不提交
+/secret/

@@ -1,0 +1,19 @@
+{
+  "id": "9000x-uos1070",
+  "name": "华为 9000X / UOS 1070",
+  "description": "UOS 20 1070，virtio 系统盘（/dev/vda1），e1000e 网卡，pci-serial 串口，virt,highmem=on。安装用 live 模式，装好后 boot=local。",
+  "machine": "virt,highmem=on",
+  "accel": "",
+  "cpu_model": "",
+  "memory_mb": 2048,
+  "cpus": 4,
+  "disk_bus": "virtio",
+  "disk_gb": 40,
+  "network_hardware": "e1000e",
+  "serial": true,
+  "kernel": "9000x/vmlinuz-patched",
+  "initrd": "9000x/initrd-patched.img",
+  "append_live": "boot=live union=overlay live-media-path=live console=tty0 console=ttyQ0 loglevel=4 selinux=0",
+  "append_run": "boot=local root=/dev/vda1 rw rootwait console=tty0 console=ttyQ0 loglevel=4 selinux=0",
+  "requires_iso": true
+}

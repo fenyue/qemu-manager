@@ -1,0 +1,11 @@
+{
+  "listen": "127.0.0.1:8787",
+  "tls": false,
+  "state_dir": "data/state",
+  "vms_dir": "data/vms",
+  "utm_root": "data/utm",
+  "iso_dirs": ["isos", "data/isos"],
+  "drivers_dir": "drivers",
+  "stop_grace": "15s",
+  "startup_timeout": "10s"
+}

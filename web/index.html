@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="qm-token" content="__QM_TOKEN__">
+  <title>QEMU Manager</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="appbar">
+    <div class="brand">QEMU Manager</div>
+    <div class="appbar-actions">
+      <span id="conn-status" class="conn ok">已连接</span>
+      <a class="logout-link" href="/logout" title="清除登录会话">退出登录</a>
+      <button id="theme-toggle" class="icon-btn" title="切换主题" aria-label="切换主题">◐</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-toolbar">
+        <input id="search" type="search" placeholder="搜索虚拟机" aria-label="搜索虚拟机">
+        <button id="btn-create" class="primary" type="button">新建</button>
+        <button id="btn-import" type="button">导入</button>
+      </div>
+      <ul id="vm-list" class="vm-list" role="listbox" aria-label="虚拟机列表"></ul>
+      <div id="list-empty" class="empty" hidden>暂无虚拟机</div>
+      <div id="sidebar-counts" class="sidebar-foot"></div>
+    </aside>
+
+    <main class="detail">
+      <div id="detail-empty" class="empty">选择左侧虚拟机查看详情</div>
+      <section id="detail-content" hidden>
+        <div class="detail-head">
+          <div class="detail-title">
+            <div class="detail-title-row">
+              <h1 id="vm-name"></h1>
+              <span id="vm-status" class="status-pill"><span class="status-dot"></span><span id="vm-status-text"></span></span>
+            </div>
+            <div id="vm-subtitle" class="muted"></div>
+          </div>
+          <div class="toolbar detail-actions" role="toolbar" aria-label="虚拟机操作">
+            <button data-action="start" class="primary" type="button">启动</button>
+            <button data-action="stop" class="primary" type="button">停止</button>
+            <button data-action="console" type="button">网页控制台</button>
+            <button data-action="settings" type="button">设置</button>
+            <button data-action="restart" type="button">重启</button>
+            <button data-action="force-stop" type="button">强制停止</button>
+            <button data-action="display" type="button">显示</button>
+            <button data-action="clipboard" type="button">剪贴板帮助</button>
+            <button data-action="logs" type="button">日志</button>
+            <button data-action="unblock" type="button" hidden>允许启动</button>
+            <button data-action="delete" class="danger" type="button">删除</button>
+          </div>
+        </div>
+
+        <div id="vm-warnings" class="warnings" hidden></div>
+        <section id="overview" class="cards" aria-label="概览"></section>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="dlg-logs" class="modal log-modal">
+    <div class="log-head">
+      <span>QEMU 日志（最后 200 行）</span>
+      <div class="log-actions">
+        <button id="log-raw" type="button" aria-pressed="false">原始日志</button>
+        <button id="log-refresh" type="button">刷新</button>
+        <button id="log-close" type="button">关闭</button>
+      </div>
+    </div>
+    <pre id="log-content"></pre>
+  </dialog>
+
+  <dialog id="dlg-create" class="modal">
+    <form id="form-create">
+      <h2>新建虚拟机</h2>
+      <label class="field">名称
+        <input id="create-name" type="text" maxlength="64" required placeholder="例如 test-8g">
+      </label>
+      <label class="field">机型
+        <select id="create-profile"><option value="">通用 UEFI 虚拟机</option></select>
+      </label>
+      <p id="create-profile-hint" class="hint"></p>
+      <div class="grid2">
+        <label class="field">内存
+          <select id="create-memory">
+            <option value="1024">1 GiB</option>
+            <option value="2048" selected>2 GiB</option>
+            <option value="4096">4 GiB</option>
+            <option value="8192">8 GiB</option>
+            <option value="16384">16 GiB</option>
+            <option value="32768">32 GiB</option>
+          </select>
+        </label>
+        <label class="field">vCPU
+          <select id="create-cpus">
+            <option value="1">1</option>
+            <option value="2" selected>2</option>
+            <option value="4">4</option>
+            <option value="6">6</option>
+            <option value="8">8</option>
+            <option value="12">12</option>
+            <option value="16">16</option>
+          </select>
+        </label>
+        <label class="field">磁盘容量
+          <select id="create-disk">
+            <option value="20">20 GiB</option>
+            <option value="40" selected>40 GiB</option>
+            <option value="60">60 GiB</option>
+            <option value="80">80 GiB</option>
+            <option value="120">120 GiB</option>
+            <option value="256">256 GiB</option>
+            <option value="512">512 GiB</option>
+          </select>
+        </label>
+        <label class="field">磁盘总线
+          <select id="create-disk-bus">
+            <option value="virtio" selected>virtio（通用，推荐）</option>
+            <option value="nvme">NVMe</option>
+          </select>
+        </label>
+        <label class="field">VNC 端口
+          <select id="create-vnc"><option value="0">自动分配</option></select>
+        </label>
+        <label class="field">网络
+          <select id="create-network">
+            <option value="user" selected>user NAT（可出站 + 端口转发）</option>
+            <option value="none">无网卡</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">ISO 扫描目录
+        <span class="scan-row">
+          <input id="create-iso-root" type="text" placeholder="留空使用默认目录">
+          <button id="btn-iso-scan" type="button">扫描</button>
+        </span>
+      </label>
+      <label class="field">ISO 安装镜像
+        <select id="create-iso"></select>
+      </label>
+      <label class="field">或手动输入 ISO 路径
+        <input id="create-iso-manual" type="text" placeholder="/path/to/xxx.iso">
+      </label>
+      <div class="grid2">
+        <label class="field">SSH 客户机端口
+          <select id="create-ssh-port">
+            <option value="22" selected>22（默认）</option>
+            <option value="2222">2222</option>
+            <option value="2200">2200</option>
+          </select>
+        </label>
+        <label class="check inline"><input id="create-ssh" type="checkbox" checked> 启用 SSH 端口转发</label>
+      </div>
+      <label class="check"><input id="create-lan" type="checkbox" checked> 允许局域网访问 VNC/SSH（仅可信网络）</label>
+      <p class="hint">默认自动创建 qcow2 磁盘与 UEFI 变量。虚拟机磁盘可用空间：<span id="create-free">读取中…</span></p>
+      <div class="modal-actions">
+        <button type="button" data-close>取消</button>
+        <button type="submit" class="primary">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-import" class="modal wide">
+    <h2>扫描并导入虚拟机</h2>
+    <div class="scan-row">
+      <label class="field grow">扫描根目录（任意绝对路径）
+        <input id="import-root" type="text" placeholder="留空使用 UTM 根目录，或填任意绝对路径">
+      </label>
+      <button id="btn-scan" type="button">扫描</button>
+    </div>
+    <p class="hint">识别 <code>*.utm</code>（config.plist）和包含 <code>vm.json</code> 的便携目录；只读扫描，不改原文件。</p>
+    <div id="import-summary" class="muted"></div>
+    <div class="table-wrap">
+      <table class="candidate-table">
+        <thead>
+          <tr>
+            <th></th><th>名称</th><th>类型</th><th>UUID</th><th>内存</th><th>vCPU</th>
+            <th>网络</th><th>磁盘</th><th>状态</th><th>提示</th>
+          </tr>
+        </thead>
+        <tbody id="import-candidates"></tbody>
+      </table>
+    </div>
+    <div id="import-result" class="import-result" hidden></div>
+    <div class="modal-actions">
+      <button type="button" data-close>关闭</button>
+      <button id="btn-import-selected" type="button" class="primary">导入选中</button>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-settings" class="modal wide settings-modal">
+    <h2>设置 — <span id="settings-title"></span></h2>
+    <div class="tabs" role="tablist">
+      <button type="button" class="tab active" data-tab="basic" role="tab">基本</button>
+      <button type="button" class="tab" data-tab="display" role="tab">显示</button>
+      <button type="button" class="tab" data-tab="disk" role="tab">磁盘</button>
+      <button type="button" class="tab" data-tab="network" role="tab">网络</button>
+      <button type="button" class="tab" data-tab="advanced" role="tab">高级</button>
+    </div>
+    <form id="form-settings">
+      <section class="tab-panel" data-panel="basic">
+        <div class="grid2">
+          <label class="field">名称
+            <input id="settings-name" type="text" maxlength="64">
+          </label>
+          <label class="field">内存
+            <select id="settings-memory">
+              <option value="1024">1 GiB</option>
+              <option value="2048">2 GiB</option>
+              <option value="4096">4 GiB</option>
+              <option value="8192">8 GiB</option>
+              <option value="16384">16 GiB</option>
+              <option value="32768">32 GiB</option>
+            </select>
+          </label>
+          <label class="field">vCPU
+            <select id="settings-cpus">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+              <option value="6">6</option>
+              <option value="8">8</option>
+              <option value="12">12</option>
+              <option value="16">16</option>
+            </select>
+          </label>
+          <label class="field">CPU 模型
+            <select id="settings-cpu-model">
+              <option value="host">host（推荐）</option>
+              <option value="max">max</option>
+              <option value="cortex-a72">cortex-a72</option>
+              <option value="neoverse-n1">neoverse-n1</option>
+              <option value="qemu64">qemu64</option>
+            </select>
+          </label>
+          <label class="field">加速器
+            <select id="settings-accel">
+              <option value="hvf">hvf（macOS 硬件加速）</option>
+              <option value="kvm">kvm（Linux 硬件加速）</option>
+              <option value="whpx">whpx（Windows 硬件加速）</option>
+              <option value="tcg">tcg（软件模拟）</option>
+            </select>
+          </label>
+          <label class="check inline"><input id="settings-rtc" type="checkbox" disabled> RTC 本地时间（首版只读）</label>
+        </div>
+        <label class="field">备注（每行一条，保存后显示在详情页；最多 20 行、每行 200 字、合计不超过 2000 字）
+          <textarea id="settings-notes" rows="4" spellcheck="false" placeholder="用途、负责人、端口约定等"></textarea>
+        </label>
+        <p class="hint">设置只在虚拟机停止时生效；连接地址卡里的 VNC/SSH 端口可随时修改，都在下一次启动应用。</p>
+      </section>
+
+      <section class="tab-panel" data-panel="display" hidden>
+        <div class="grid2">
+          <label class="field">分辨率
+            <select id="settings-resolution">
+              <option value="1280x800">1280 × 800</option>
+              <option value="1600x900">1600 × 900</option>
+              <option value="1920x1080">1920 × 1080</option>
+              <option value="2560x1440">2560 × 1440</option>
+              <option value="2560x1600">2560 × 1600</option>
+              <option value="3840x2160">3840 × 2160</option>
+            </select>
+          </label>
+          <label class="field">VNC 端口
+            <select id="settings-vnc"><option value="0">自动分配</option></select>
+          </label>
+          <label class="field">输入设备
+            <select id="settings-input">
+              <option value="usb">usb</option>
+              <option value="virtio">virtio</option>
+              <option value="none">none</option>
+            </select>
+          </label>
+        </div>
+        <label class="check"><input id="settings-audio" type="checkbox"> 启用音频（coreaudio）</label>
+        <p class="hint">“自动分配”在启动时发现端口被外部程序占用会自动换一个；手动选择的端口固定不变，被占用会报错。</p>
+        <p class="hint">文本剪贴板需客户机安装并运行 <code>spice-vdagent</code>；文件传输暂不支持。</p>
+      </section>
+
+      <section class="tab-panel" data-panel="disk" hidden>
+        <div id="settings-disks" class="disk-list"></div>
+        <label class="field">CD / ISO
+          <select id="settings-cd"></select>
+        </label>
+        <p class="hint">磁盘扩容、新增磁盘与快照属于二期功能。</p>
+      </section>
+
+      <section class="tab-panel" data-panel="network" hidden>
+        <div class="grid2">
+          <label class="field">模式
+            <input id="settings-net-mode" type="text" value="user (NAT)" disabled>
+          </label>
+          <label class="field">原 UTM 模式
+            <input id="settings-net-original" type="text" disabled>
+          </label>
+          <label class="field">MAC 地址
+            <input id="settings-net-mac" type="text" disabled>
+          </label>
+          <label class="field">SSH 主机端口
+            <select id="settings-ssh-port"><option value="0">自动分配</option></select>
+          </label>
+        </div>
+        <label class="check"><input id="settings-ssh" type="checkbox"> 启用 SSH 端口转发（guest 22）</label>
+        <label class="check"><input id="settings-lan-access" type="checkbox"> 允许局域网访问 VNC/SSH（仅限可信局域网）</label>
+        <p class="hint">SSH 端口选“自动分配”时，启动遇到占用会自动更换；手动选择后固定不变。</p>
+        <p class="hint">首版网络固定为 user NAT；Shared/Bridged 原网段与其它端口转发为二期功能。VNC 无密码，请只在可信局域网开启。</p>
+      </section>
+
+      <section class="tab-panel" data-panel="advanced" hidden>
+        <label class="field" id="settings-boot-wrap" hidden>启动模式（9000 机型）
+          <select id="settings-boot-mode">
+            <option value="run">已安装系统（boot=local）</option>
+            <option value="install">安装 / live（boot=live 或 casper）</option>
+          </select>
+        </label>
+        <label class="field">额外参数（每行一个 token，仅允许成对的 -device）
+          <textarea id="settings-extra" rows="6" spellcheck="false" placeholder="-device&#10;virtio-serial"></textarea>
+        </label>
+        <p class="hint danger-text">高级参数会直接进入 QEMU argv，错误配置可能导致虚拟机无法启动。</p>
+        <div class="row-between">
+          <button id="btn-reset-defaults" type="button">恢复 UTM 默认</button>
+        </div>
+        <div id="settings-warnings" class="warnings"></div>
+      </section>
+
+      <div class="modal-actions">
+        <button type="button" data-close>取消</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-clipboard" class="modal">
+    <h2>文本剪贴板（默认已开启）</h2>
+    <p id="clipboard-status" class="hint"></p>
+    <p>剪贴板通道在虚拟机启动时已自动开启，不需要单独打开；在网页控制台里用 <kbd>Ctrl+C</kbd> / <kbd>Ctrl+V</kbd> 即可同步文本，文件传输不支持。</p>
+    <p class="hint">状态里的“已打开剪贴板端口”只表示客户机打开了这个端口，通常是代理程序在运行；UEFI 固件也可能打开它，并不保证代理一定在运行。能否真的复制粘贴，请在网页控制台里试一次。</p>
+    <p>网页控制台与客户机桌面之间同步文本，需要客户机安装并运行 <code>spice-vdagent</code>：</p>
+    <pre id="clipboard-commands"></pre>
+    <p class="hint">装好后重启客户机，或执行 <code>systemctl --user restart spice-vdagent</code>。Windows 客户机请安装 virtio-win 里的 spice-vdagent。</p>
+    <div class="modal-actions">
+      <button id="btn-clipboard-console" type="button" class="primary">打开网页控制台</button>
+      <button type="button" data-close>关闭</button>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-delete" class="modal">
+    <h2>删除虚拟机</h2>
+    <div id="delete-info" class="delete-info"></div>
+    <label class="check" id="delete-disks-wrap">
+      <input id="delete-disks" type="checkbox"> 同时删除虚拟机磁盘（不可恢复）
+    </label>
+    <div id="delete-paths" class="delete-paths" hidden></div>
+    <label class="field" id="delete-confirm-wrap" hidden>输入虚拟机名称以确认
+      <input id="delete-confirm" type="text" autocomplete="off">
+    </label>
+    <p id="delete-note" class="hint"></p>
+    <label class="field">本机管理口令
+      <input id="delete-local-token" type="password" autocomplete="new-password" spellcheck="false">
+    </label>
+    <label class="check">
+      <input id="delete-remember-token" type="checkbox"> 在本浏览器记住这个口令
+    </label>
+    <p class="hint">只有本机可以删除虚拟机。口令可在本机终端执行 <code>qemu-manager local-token</code> 获取。</p>
+    <div class="modal-actions">
+      <button type="button" data-close>取消</button>
+      <button id="btn-delete-confirm" type="button" class="danger">删除</button>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-unblock" class="modal">
+    <h2>允许启动</h2>
+    <div id="unblock-info" class="delete-info"></div>
+    <p class="hint">导入时检测到以下设备可能不受支持，因此暂时禁止启动：</p>
+    <div id="unblock-reasons" class="delete-paths"></div>
+    <p class="hint">这些设备可能不受支持，解除后启动可能失败或行为异常。</p>
+    <div class="modal-actions">
+      <button type="button" data-close>取消</button>
+      <button id="btn-unblock-confirm" type="button" class="primary">允许启动</button>
+    </div>
+  </dialog>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

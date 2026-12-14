@@ -1,0 +1,19 @@
+{
+  "id": "9000c-2403",
+  "name": "华为 9000C / 麒麟 2403",
+  "description": "Kylin V10 2403-pangux，NVMe 系统盘，virtio 网卡，pci-serial 串口，virt,highmem=on。安装用 ISO live 启动，装好后 boot=local 从 /dev/nvme0n1p1 启动。",
+  "machine": "virt,highmem=on",
+  "accel": "",
+  "cpu_model": "",
+  "memory_mb": 2048,
+  "cpus": 4,
+  "disk_bus": "nvme",
+  "disk_gb": 40,
+  "network_hardware": "virtio-net-pci",
+  "serial": true,
+  "kernel": "9000c/vmlinuz-hvf",
+  "initrd": "9000c/initrd-patched.gz",
+  "append_live": "boot=casper nopersistent rw earlycon=pl011,mmio32,0x09000000 console=ttyAMA0 console=ttyQ0 initcall_blacklist=ffa_init,krp_set_init",
+  "append_run": "selinux=0 kysec_status=0 kysec_exectl=0 kysec_netctl=0 kysec_fpro=0 kysec_devctl=0 boot=local root=/dev/nvme0n1p1 rw rootwait earlycon=pl011,mmio32,0x09000000 console=ttyAMA0 console=ttyQ0 initcall_blacklist=ffa_init,krp_set_init",
+  "requires_iso": true
+}

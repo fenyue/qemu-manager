@@ -1,0 +1,5 @@
+# Prebuilt kernels/initrds are large; keep them out of git history.
+/9000c/*
+/9000x/*
+!/9000c/README.md
+!/9000x/README.md

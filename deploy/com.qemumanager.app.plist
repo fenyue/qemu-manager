@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.qemumanager.app</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{BIN_PATH}}</string>
+    <string>serve</string>
+    <string>--listen</string>
+    <string>{{ADDR}}</string>
+    <string>--tls</string>
+    <string>--data</string>
+    <string>{{STATE_DIR}}</string>
+    <string>--utm-root</string>
+    <string>{{UTM_ROOT}}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>{{WORKDIR}}</string>
+  <key>StandardOutPath</key>
+  <string>{{LOG_OUT}}</string>
+  <key>StandardErrorPath</key>
+  <string>{{LOG_ERR}}</string>
+</dict>
+</plist>
