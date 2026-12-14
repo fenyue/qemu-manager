@@ -166,12 +166,13 @@
   <dialog id="dlg-import" class="modal wide">
     <h2>扫描并导入虚拟机</h2>
     <div class="scan-row">
-      <label class="field grow">扫描根目录（任意绝对路径）
-        <input id="import-root" type="text" placeholder="留空使用 UTM 根目录，或填任意绝对路径">
+      <label class="field grow">扫描根目录（任意绝对路径，支持 ~）
+        <input id="import-root" type="text" placeholder="留空使用 UTM 根目录，或填任意绝对路径（~ 可用）">
       </label>
       <button id="btn-scan" type="button">扫描</button>
     </div>
-    <p class="hint">识别 <code>*.utm</code>（config.plist）和包含 <code>vm.json</code> 的便携目录；只读扫描，不改原文件。</p>
+    <p class="hint">识别 <code>*.utm</code>（config.plist）和包含 <code>vm.json</code> 的便携目录，会递归识别子目录（最多 6 层）；只读扫描，不改原文件。</p>
+    <div id="import-warnings" hidden></div>
     <div id="import-summary" class="muted"></div>
     <div class="table-wrap">
       <table class="candidate-table">

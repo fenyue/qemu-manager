@@ -102,6 +102,7 @@ type DiskView struct {
 type NetworkView struct {
 	Mode         string        `json:"mode"`
 	OriginalMode string        `json:"original_mode"`
+	Hardware     string        `json:"hardware"`
 	MAC          string        `json:"mac"`
 	HostFwd      []HostFwdView `json:"hostfwd"`
 	LANAccess    bool          `json:"lan_access"`
@@ -206,6 +207,7 @@ type ScanResult struct {
 	Scanned    int             `json:"scanned"`
 	Unique     int             `json:"unique"`
 	Candidates []ScanCandidate `json:"candidates"`
+	Warnings   []string        `json:"warnings"`
 	DurationMS int64           `json:"duration_ms"`
 }
 

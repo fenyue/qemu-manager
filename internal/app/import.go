@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -17,9 +18,32 @@ import (
 // vm.json directory. Parsing and duplicate marking never modify the sources.
 func (s *Service) Scan(ctx context.Context, root string) (ScanResult, error) {
 	start := s.now()
-	scanRoot, err := s.resolveScanRoot(root)
+	scanRoot, usedDefault, err := s.resolveScanRoot(root)
 	if err != nil {
 		return ScanResult{}, err
+	}
+	if usedDefault {
+		// A fresh machine may not have the default UTM directory. Return an
+		// empty result with a readable warning instead of a 400 so the import
+		// dialog still opens with a hint about what to fill in.
+		if st, err := os.Stat(scanRoot); err != nil || !st.IsDir() {
+			return ScanResult{
+				Root:       scanRoot,
+				Candidates: []ScanCandidate{},
+				Warnings:   []string{fmt.Sprintf("默认 UTM 目录不存在：%s，请填写实际目录", scanRoot)},
+				DurationMS: s.now().Sub(start).Milliseconds(),
+			}, nil
+		}
+		if dir, err := os.Open(scanRoot); err != nil {
+			return ScanResult{
+				Root:       scanRoot,
+				Candidates: []ScanCandidate{},
+				Warnings:   []string{fmt.Sprintf("默认 UTM 目录不可读：%s（%v），请检查权限或填写实际目录", scanRoot, err)},
+				DurationMS: s.now().Sub(start).Milliseconds(),
+			}, nil
+		} else {
+			_ = dir.Close()
+		}
 	}
 	bundles, err := utm.ScanBundles(ctx, scanRoot, 6)
 	if err != nil {
@@ -128,6 +152,7 @@ func (s *Service) Scan(ctx context.Context, root string) (ScanResult, error) {
 		Scanned:    len(bundles) + len(portable),
 		Unique:     unique,
 		Candidates: cands,
+		Warnings:   []string{},
 		DurationMS: s.now().Sub(start).Milliseconds(),
 	}, nil
 }
@@ -141,7 +166,7 @@ func (s *Service) Import(ctx context.Context, paths []string) (ImportResult, err
 	result := ImportResult{Imported: []VMView{}, Skipped: []ImportSkip{}, Failed: []ImportFailure{}}
 	clean := make([]string, 0, len(paths))
 	for _, rawPath := range dedupeStrings(paths) {
-		path := strings.TrimSpace(rawPath)
+		path := expandUserPath(strings.TrimSpace(rawPath))
 		if path == "" {
 			result.Failed = append(result.Failed, ImportFailure{Code: "invalid_argument", Reason: "导入路径为空"})
 			continue
@@ -177,10 +202,11 @@ func (s *Service) ImportUUIDs(ctx context.Context, uuids []string) ImportResult 
 	}
 	s.importMu.Lock()
 	defer s.importMu.Unlock()
-	bundles, err := utm.ScanBundles(ctx, s.cfg.UTMRoot, 6)
+	utmRoot := expandUserPath(strings.TrimSpace(s.cfg.UTMRoot))
+	bundles, err := utm.ScanBundles(ctx, utmRoot, 6)
 	if err != nil {
 		result.Failed = append(result.Failed, ImportFailure{
-			Path: s.cfg.UTMRoot, Code: codeOf(err), Reason: errorMessage(err),
+			Path: utmRoot, Code: codeOf(err), Reason: errorMessage(err),
 		})
 		return result
 	}
@@ -200,7 +226,7 @@ func (s *Service) ImportUUIDs(ctx context.Context, uuids []string) ImportResult 
 		path, ok := found[u]
 		if !ok {
 			result.Failed = append(result.Failed, ImportFailure{
-				Code: "not_found", Reason: fmt.Sprintf("在 %s 中未找到 UUID %s", s.cfg.UTMRoot, u),
+				Code: "not_found", Reason: fmt.Sprintf("在 %s 中未找到 UUID %s", utmRoot, u),
 			})
 			continue
 		}
@@ -291,26 +317,69 @@ func (s *Service) importOne(ctx context.Context, normalizer *utm.Normalizer, pat
 	return vm, "", ""
 }
 
-func (s *Service) resolveScanRoot(root string) (string, error) {
-	root = strings.TrimSpace(root)
-	if root == "" {
-		root = s.cfg.UTMRoot
+// expandUserPath expands a leading "~", "~/" (and "~\" on Windows) to the
+// current user's home directory. "~user" forms are left untouched; callers
+// still require the result to be absolute.
+func expandUserPath(path string) string {
+	var rest string
+	switch {
+	case path == "~":
+		rest = ""
+	case strings.HasPrefix(path, "~/"):
+		rest = path[2:]
+	case runtime.GOOS == "windows" && strings.HasPrefix(path, `~\`):
+		rest = path[2:]
+	default:
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if rest == "" {
+		return home
+	}
+	return filepath.Join(home, rest)
+}
+
+// resolveScanRoot expands ~, falls back to the configured UTM root when the
+// caller left root empty, and reports whether that default was used. Explicit
+// roots stay strict (missing or unreadable is a 400); a missing default root is
+// handled by Scan as an empty result with a warning.
+func (s *Service) resolveScanRoot(root string) (string, bool, error) {
+	root = expandUserPath(strings.TrimSpace(root))
+	usedDefault := root == ""
+	if usedDefault {
+		root = expandUserPath(strings.TrimSpace(s.cfg.UTMRoot))
 	}
 	if root == "" {
-		return "", qmerr.New("invalid_argument", 400, "未指定扫描目录").
+		return "", usedDefault, qmerr.New("invalid_argument", 400, "未指定扫描目录").
 			WithDetail("field", "root")
 	}
 	abs, err := filepath.Abs(root)
 	if err != nil {
-		return "", qmerr.Wrap("invalid_argument", 400, "扫描目录非法", err).
+		return "", usedDefault, qmerr.Wrap("invalid_argument", 400, "扫描目录非法", err).
 			WithDetail("root", root)
 	}
 	st, err := os.Stat(abs)
 	if err != nil || !st.IsDir() {
-		return "", qmerr.New("invalid_argument", 400, "扫描目录不存在或不是目录").
+		if usedDefault {
+			return abs, true, nil
+		}
+		return "", false, qmerr.New("invalid_argument", 400, "扫描目录不存在或不是目录").
 			WithDetail("root", abs)
 	}
-	return abs, nil
+	if !usedDefault {
+		// WalkDir silently yields zero bundles for an unreadable root; an
+		// explicit root the user cannot read is a bad path, not an empty scan.
+		dir, err := os.Open(abs)
+		if err != nil {
+			return "", false, qmerr.New("invalid_argument", 400, "扫描目录不可读").
+				WithDetail("root", abs)
+		}
+		_ = dir.Close()
+	}
+	return abs, usedDefault, nil
 }
 
 func (s *Service) uniqueName(base string) string {

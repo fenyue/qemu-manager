@@ -1187,11 +1187,23 @@ func (m *Manager) startLocked(ctx context.Context, vm *store.VM) error {
 
 	select {
 	case ex := <-proc.WaitCh:
-		m.setErrorState(vm.ID, fmt.Sprintf("QEMU 启动后立即退出（code=%d）", ex.Code))
+		// A signal death (Code == -1) on macOS is almost always the kernel's
+		// TASK_EXC_GUARD_VM_FATAL guard around HVF's hv_vm_unmap, which QEMU
+		// 11.x triggers unconditionally. Surface the signal and the two useful
+		// next steps instead of a bare "exit code -1".
+		detail := fmt.Sprintf("QEMU 启动后立即退出（code=%d）", ex.Code)
+		startErr := qmerr.New("qemu_start_failed", 500, "QEMU 启动后立即退出").
+			WithDetail("exit_code", ex.Code)
+		if ex.Signal != "" {
+			detail += "，signal=" + ex.Signal
+			startErr = startErr.WithDetail("signal", ex.Signal).
+				WithDetail("hint", "进程被信号终止：macOS 上多为 HVF 内核 guard（SIGKILL/SIGBUS）。"+
+					"查看 ~/Library/Logs/DiagnosticReports 下 qemu-system 的报告；"+
+					"运行 install-qemu --auto 安装管理器自带的 QEMU 10.2.2 后再试")
+		}
+		m.setErrorState(vm.ID, detail)
 		cleanupRuntimeFiles(m.cfg, vm.ID)
-		return qmerr.New("qemu_start_failed", 500, "QEMU 启动后立即退出").
-			WithDetail("exit_code", ex.Code).
-			WithDetail("log_tail", tailFile(plan.LogPath, 30))
+		return startErr.WithDetail("log_tail", tailFile(plan.LogPath, 30))
 	case <-time.After(300 * time.Millisecond):
 	case <-ctx.Done():
 		m.killPID(proc.PID)

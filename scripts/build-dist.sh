@@ -48,11 +48,19 @@ for target in "${targets[@]}"; do
         cp -R "$ROOT/licenses" "$stage/licenses"
     fi
 
-    # The host target may carry a fully relocatable QEMU prefix.
+    # The host target may carry a fully relocatable QEMU prefix. On macOS use
+    # the pinned --auto build: copying the developer's Homebrew QEMU can ship
+    # 11.x, whose HVF guard crash this release exists to avoid.
     if [[ "${BUNDLE_HOST_QEMU:-0}" == "1" && "$goos" == "$(go env GOOS)" && "$goarch" == "$(go env GOARCH)" ]]; then
-        "$stage/$bin" install-qemu --dest "$stage/qemu" || {
-            echo "警告：install-qemu 失败，$name 不含 QEMU" >&2
-        }
+        if [[ "$goos" == "darwin" ]]; then
+            "$stage/$bin" install-qemu --auto --dest "$stage/qemu" || {
+                echo "警告：install-qemu --auto 失败，$name 不含 QEMU" >&2
+            }
+        else
+            "$stage/$bin" install-qemu --dest "$stage/qemu" || {
+                echo "警告：install-qemu 失败，$name 不含 QEMU" >&2
+            }
+        fi
     fi
 
     (cd "$DIST" && zip -qr "$name.zip" "$name")

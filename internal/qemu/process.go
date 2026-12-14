@@ -15,8 +15,12 @@ import (
 // Exit is the result of a child QEMU process.
 type Exit struct {
 	Code int
-	Err  error
-	At   time.Time
+	// Signal is the signal name when the child was killed (SIGKILL, SIGBUS,
+	// ...); empty for a normal exit. Code is -1 in that case. Windows has no
+	// signal concept, so Signal stays empty there.
+	Signal string
+	Err    error
+	At     time.Time
 }
 
 // Process is a supervised QEMU child. The manager never daemonizes QEMU: it
@@ -64,13 +68,15 @@ func Spawn(cfg config.Config, argv []string, logPath string) (*Process, error) {
 	go func() {
 		err := cmd.Wait()
 		code := 0
+		signal := ""
 		if err != nil {
 			code = -1
 			if ee, ok := err.(*exec.ExitError); ok {
 				code = ee.ExitCode()
 			}
+			signal = exitSignalName(err)
 		}
-		p.WaitCh <- Exit{Code: code, Err: err, At: time.Now()}
+		p.WaitCh <- Exit{Code: code, Signal: signal, Err: err, At: time.Now()}
 		close(p.WaitCh)
 	}()
 	return p, nil

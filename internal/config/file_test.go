@@ -61,6 +61,29 @@ func TestConfigFilePrecedence(t *testing.T) {
 	}
 }
 
+func TestConfigFileExpandsTilde(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home directory")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := `{"vms_dir": "~/QemuManager/vms", "iso_dirs": ["~/isos"]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load([]string{"--config", path})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if want := filepath.Join(home, "QemuManager", "vms"); cfg.VMsDir != want {
+		t.Fatalf("vms_dir = %q, want %q", cfg.VMsDir, want)
+	}
+	if len(cfg.ISODirs) == 0 || cfg.ISODirs[0] != filepath.Join(home, "isos") {
+		t.Fatalf("iso_dirs = %v", cfg.ISODirs)
+	}
+}
+
 func TestResolveExecutablePrefersPortable(t *testing.T) {
 	base := t.TempDir()
 	binDir := filepath.Join(base, "qemu", "bin")

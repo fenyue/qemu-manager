@@ -523,6 +523,7 @@ func networkView(n *store.Network, lanIP string, guestIPs []string, ipState stri
 	out := &NetworkView{
 		Mode:         n.Mode,
 		OriginalMode: n.OriginalMode,
+		Hardware:     n.Hardware,
 		MAC:          n.MAC,
 		HostFwd:      make([]HostFwdView, 0, len(n.HostFwd)),
 		LANAccess:    lanAccess,

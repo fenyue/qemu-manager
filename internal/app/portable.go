@@ -139,11 +139,16 @@ func scanPortable(ctx context.Context, root string, maxDepth int) ([]portableCan
 	}
 	var out []portableCandidate
 	err = filepath.WalkDir(abs, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if walkErr != nil {
+			// One unreadable subtree must not discard portable VMs found
+			// elsewhere. Skip unreadable directories and ignore files.
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			if d.IsDir() {

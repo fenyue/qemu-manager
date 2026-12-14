@@ -791,3 +791,61 @@ func TestQGADerivedPortsDisjointFromQMP(t *testing.T) {
 		t.Fatalf("QGAEndpoint(vnc=5911) = %q, want tcp:127.0.0.1:7911", got)
 	}
 }
+
+// TestBuildPlanVirtioNetDevice covers UTM bundles that record the MMIO NIC
+// model. It must keep the exact -device <model>,mac=...,netdev=net0 shape and
+// the same host forwarding as the PCI model; silently switching to PCI would
+// change what the guest sees.
+func TestBuildPlanVirtioNetDevice(t *testing.T) {
+	cfg := testConfig(t)
+	vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+	vm.Network.Hardware = "virtio-net-device"
+	plan, err := BuildPlan(cfg, vm)
+	if err != nil {
+		t.Fatalf("build plan: %v", err)
+	}
+	wantDevice := "virtio-net-device,mac=" + vm.Network.MAC + ",netdev=net0"
+	if !containsArg(plan.Argv, wantDevice) {
+		t.Fatalf("missing %q: %v", wantDevice, plan.Argv)
+	}
+	if netdev := argAfter(t, plan.Argv, "-netdev"); netdev != "user,id=net0,hostfwd=tcp:127.0.0.1:2200-:22" {
+		t.Fatalf("netdev = %q", netdev)
+	}
+}
+
+// TestBuildPlanManagedShareDir pins the -L wiring for a portable qemu/ tree:
+// the flag appears only for qemu/bin/qemu-system-* with a sibling share/qemu,
+// and points at the absolute directory. A Homebrew binary also has a sibling
+// share tree but must not get -L.
+func TestBuildPlanManagedShareDir(t *testing.T) {
+	cfg := testConfig(t)
+	vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+	plan, err := BuildPlan(cfg, vm)
+	if err != nil {
+		t.Fatalf("build plan: %v", err)
+	}
+	if containsArg(plan.Argv, "-L") {
+		t.Fatalf("system QEMU argv must not carry -L: %v", plan.Argv)
+	}
+
+	root := t.TempDir()
+	cfg.QEMUBin = writeTestFile(t, filepath.Join(root, "qemu", "bin", "qemu-system-aarch64"), "#!/bin/sh\n")
+	share := filepath.Join(root, "qemu", "share", "qemu")
+	if err := os.MkdirAll(share, 0o755); err != nil {
+		t.Fatalf("mkdir share: %v", err)
+	}
+	plan, err = BuildPlan(cfg, vm)
+	if err != nil {
+		t.Fatalf("build plan: %v", err)
+	}
+	want, err := filepath.Abs(share)
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	if got := argAfter(t, plan.Argv, "-L"); got != want {
+		t.Fatalf("-L = %q, want %q", got, want)
+	}
+	if idx := indexOf(plan.Argv, "-L"); idx < indexOf(plan.Argv, "-machine") {
+		t.Fatalf("-L must follow -machine: %v", plan.Argv)
+	}
+}

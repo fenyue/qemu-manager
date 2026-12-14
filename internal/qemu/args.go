@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -190,6 +191,12 @@ func BuildPlan(cfg config.Config, vm *store.VM) (LaunchPlan, error) {
 			fmt.Sprintf("CPU 型号 %q 含非法字符（不支持 features 串）", cpuModel)).WithDetail("field", "cpu_model")
 	}
 	argv = append(argv, "-cpu", cpuModel)
+	// A portable qemu/ directory ships its own firmware/keymaps. -L keeps QEMU
+	// from mixing them with a Homebrew/UTM installation; it is only emitted
+	// when the sibling share/qemu exists, so system QEMU argv stays unchanged.
+	if share := managedShareDir(cfg.QEMUBin); share != "" {
+		argv = append(argv, "-L", share)
+	}
 
 	if vm.CPUs < 1 || vm.CPUs > 16 {
 		return plan, qmerr.New("invalid_argument", 400, "CPU 数量必须在 1-16").WithDetail("field", "cpus")
@@ -366,9 +373,9 @@ func BuildPlan(cfg config.Config, vm *store.VM) (LaunchPlan, error) {
 		if hw == "" {
 			hw = "virtio-net-pci"
 		}
-		if hw != "virtio-net-pci" && hw != "e1000e" {
+		if hw != "virtio-net-pci" && hw != "virtio-net-device" && hw != "e1000e" {
 			return plan, qmerr.New("invalid_argument", 400,
-				fmt.Sprintf("网卡型号 %q 不受支持（virtio-net-pci/e1000e）", hw)).WithDetail("field", "network.hardware")
+				fmt.Sprintf("网卡型号 %q 不受支持（virtio-net-pci/virtio-net-device/e1000e）", hw)).WithDetail("field", "network.hardware")
 		}
 		argv = append(argv, "-device", hw+",mac="+n.MAC+",netdev=net0")
 		netdev := "user,id=net0"
@@ -551,6 +558,36 @@ func isIPv4Literal(s string) bool {
 	}
 	ip := net.ParseIP(s)
 	return ip != nil && ip.To4() != nil
+}
+
+// managedShareDir returns the share/qemu directory that belongs to a portable
+// qemu/ tree (qemu/bin/qemu-system-* or qemu/qemu-system-*), or "" for a system
+// install. A Homebrew binary also has <prefix>/share/qemu, but that tree is
+// already found by QEMU itself; passing -L there would override the system
+// firmware search path for no reason.
+func managedShareDir(qemuBin string) string {
+	if strings.TrimSpace(qemuBin) == "" {
+		return ""
+	}
+	binDir := filepath.Dir(qemuBin)
+	var dir string
+	switch {
+	case filepath.Base(binDir) == "qemu":
+		dir = filepath.Join(binDir, "share", "qemu")
+	case filepath.Base(binDir) == "bin" && filepath.Base(filepath.Dir(binDir)) == "qemu":
+		dir = filepath.Join(binDir, "..", "share", "qemu")
+	default:
+		return ""
+	}
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	return abs
 }
 
 func fileExists(path string) bool {

@@ -13,6 +13,10 @@ const (
 	stillActive                    = 259 // STATUS_PENDING
 )
 
+// exitSignalName is a no-op on Windows: QEMU is stopped with TerminateProcess,
+// which reports an exit code instead of a signal, so there is no name to show.
+func exitSignalName(err error) string { return "" }
+
 // configureProcess creates QEMU in a new process group and hides the console
 // window when the manager is launched from Explorer.
 func configureProcess(cmd *exec.Cmd) {

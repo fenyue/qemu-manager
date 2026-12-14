@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"qemu-manager/internal/config"
@@ -242,5 +243,71 @@ func TestImportEmptyPathsDoesNotpanic(t *testing.T) {
 	}
 	if result.Imported == nil || result.Skipped == nil || result.Failed == nil {
 		t.Fatalf("slices must be non-nil: %+v", result)
+	}
+}
+
+func TestScanAndImportExpandHomeDirectory(t *testing.T) {
+	svc, _, _, _ := setupScanImport(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	bundle := makeBundle(t, home, "homevm")
+
+	scan, err := svc.Scan(context.Background(), "~")
+	if err != nil {
+		t.Fatalf("Scan(~): %v", err)
+	}
+	if scan.Root != home {
+		t.Fatalf("scan root = %q, want %q", scan.Root, home)
+	}
+	if len(scan.Candidates) != 1 || scan.Candidates[0].Path != bundle {
+		t.Fatalf("scan candidates = %+v", scan.Candidates)
+	}
+
+	imported, err := svc.Import(context.Background(), []string{"~/homevm.utm"})
+	if err != nil {
+		t.Fatalf("Import(~/homevm.utm): %v", err)
+	}
+	if len(imported.Imported) != 1 || imported.Imported[0].ID != testVM2ID {
+		t.Fatalf("import result = %+v", imported)
+	}
+}
+
+func TestScanDefaultRootMissingReturnsWarning(t *testing.T) {
+	svc, _, _, _ := setupScanImport(t)
+	missing := filepath.Join(t.TempDir(), "missing-utm")
+	svc.cfg.UTMRoot = missing
+
+	result, err := svc.Scan(context.Background(), "")
+	if err != nil {
+		t.Fatalf("missing default root must not fail the scan: %v", err)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "默认 UTM 目录不存在") {
+		t.Fatalf("warnings = %v", result.Warnings)
+	}
+	if !strings.Contains(result.Warnings[0], missing) {
+		t.Fatalf("warning should name the missing root: %v", result.Warnings)
+	}
+	if result.Scanned != 0 || len(result.Candidates) != 0 {
+		t.Fatalf("missing default root should yield no candidates: %+v", result)
+	}
+	if result.Root != missing {
+		t.Fatalf("root = %q, want %q", result.Root, missing)
+	}
+}
+
+func TestScanFindsBundleAtDepthSix(t *testing.T) {
+	svc, _, _, _ := setupScanImport(t)
+	base := t.TempDir()
+	bundle := makeBundle(t, filepath.Join(base, "d1", "d2", "d3", "d4", "d5"), "deep")
+	// Seven levels below the root must stay out of the scan.
+	makeBundle(t, filepath.Join(base, "x1", "x2", "x3", "x4", "x5", "x6"), "toodeep")
+
+	result, err := svc.Scan(context.Background(), base)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(result.Candidates) != 1 || result.Candidates[0].Path != bundle {
+		t.Fatalf("candidates = %+v, want only %s", result.Candidates, bundle)
 	}
 }

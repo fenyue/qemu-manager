@@ -302,3 +302,108 @@ func TestQGASocket(t *testing.T) {
 		t.Fatalf("validate: %v", err)
 	}
 }
+
+// TestAutoInstallQEMUDefault pins the auto-install default: a fresh bundle must
+// try to fetch the managed QEMU, and only an explicit qemu_bin may override it.
+func TestAutoInstallQEMUDefault(t *testing.T) {
+	cfg, err := Default()
+	if err != nil {
+		t.Fatalf("default: %v", err)
+	}
+	if !cfg.AutoInstallQEMU {
+		t.Fatal("AutoInstallQEMU should default to true")
+	}
+	if cfg.QEMUBinExplicit || cfg.QEMUImgExplicit {
+		t.Fatalf("platform defaults must not count as explicit: %+v", cfg)
+	}
+}
+
+func TestLoadQEMUBinExplicitFlag(t *testing.T) {
+	cfg, err := Load([]string{"--qemu-bin", "/bin/sh", "--data", t.TempDir()})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !cfg.QEMUBinExplicit {
+		t.Fatal("--qemu-bin must set QEMUBinExplicit")
+	}
+	if cfg.QEMUBin != "/bin/sh" {
+		t.Fatalf("QEMUBin = %q", cfg.QEMUBin)
+	}
+}
+
+func TestLoadQEMUBinExplicitFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"qemu_bin":"/bin/sh"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load([]string{"--config", path})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !cfg.QEMUBinExplicit {
+		t.Fatal("config.json qemu_bin must set QEMUBinExplicit")
+	}
+	if cfg.QEMUBin != "/bin/sh" {
+		t.Fatalf("QEMUBin = %q", cfg.QEMUBin)
+	}
+}
+
+func TestLoadQEMUBinExplicitEnv(t *testing.T) {
+	t.Setenv("QM_QEMU_BIN", "/bin/sh")
+	cfg, err := Load(nil)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !cfg.QEMUBinExplicit || cfg.QEMUBin != "/bin/sh" {
+		t.Fatalf("QM_QEMU_BIN must be explicit: %+v", cfg)
+	}
+}
+
+func TestLoadAutoInstallQEMUToggle(t *testing.T) {
+	cfg, err := Load([]string{"--no-auto-qemu"})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AutoInstallQEMU {
+		t.Fatal("--no-auto-qemu must disable auto install")
+	}
+
+	// --no-auto-qemu=false keeps the default on; only an explicit true disables.
+	cfg, err = Load([]string{"--no-auto-qemu=false"})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !cfg.AutoInstallQEMU {
+		t.Fatal("--no-auto-qemu=false must keep auto install enabled")
+	}
+
+	t.Setenv("QM_AUTO_QEMU", "false")
+	cfg, err = Load(nil)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AutoInstallQEMU {
+		t.Fatal("QM_AUTO_QEMU=false must disable auto install")
+	}
+
+	t.Setenv("QM_AUTO_QEMU", "not-a-bool")
+	if _, err := Load(nil); err == nil {
+		t.Fatal("invalid QM_AUTO_QEMU must be rejected")
+	}
+}
+
+func TestLoadAutoInstallQEMUFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"auto_install_qemu":false}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load([]string{"--config", path})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AutoInstallQEMU {
+		t.Fatal("config.json auto_install_qemu=false must disable auto install")
+	}
+}

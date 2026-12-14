@@ -6,6 +6,7 @@
   "utm_root": "data/utm",
   "iso_dirs": ["isos", "data/isos"],
   "drivers_dir": "drivers",
+  "auto_install_qemu": true,
   "stop_grace": "15s",
   "startup_timeout": "10s"
 }

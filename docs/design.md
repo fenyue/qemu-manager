@@ -1541,7 +1541,7 @@ func PortHolder(port int) string
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "go": "go1.27.1",
   "platform": "darwin/arm64",
   "pid": 123,
@@ -1566,7 +1566,7 @@ func PortHolder(port int) string
 `GET /api/health`
 
 ```json
-{"ok": true, "version": "0.1.0", "pid": 123, "uptime_s": 100, "time": "..."}
+{"ok": true, "version": "0.1.1", "pid": 123, "uptime_s": 100, "time": "..."}
 ```
 
 - 不检查 QEMU；liveness only。

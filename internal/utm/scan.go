@@ -31,11 +31,16 @@ func ScanBundles(ctx context.Context, root string, maxDepth int) ([]*Bundle, err
 	seen := make(map[string]struct{})
 	var bundles []*Bundle
 	err = filepath.WalkDir(abs, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if walkErr != nil {
+			// One unreadable subtree must not discard bundles found elsewhere.
+			// Skip directories we cannot read and ignore unreadable files.
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			if d.IsDir() {

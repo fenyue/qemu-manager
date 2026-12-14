@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the manager version reported by the CLI and /api/health.
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 // Range is an inclusive TCP port range.
 type Range struct {
@@ -76,6 +76,18 @@ type Config struct {
 	Lsof         string
 	Ps           string
 	Plutil       string
+
+	// QEMUBinExplicit/QEMUImgExplicit record that the path came from a flag,
+	// environment variable or config.json. The managed QEMU auto-install must
+	// never override an explicit choice; it only warns and keeps the system
+	// QEMU.
+	QEMUBinExplicit bool
+	QEMUImgExplicit bool
+
+	// AutoInstallQEMU allows the first macOS run to download the pinned QEMU
+	// (see internal/qemudist) into <exe>/qemu. Disabled by --no-auto-qemu or
+	// QM_AUTO_QEMU=false.
+	AutoInstallQEMU bool
 
 	Ports         Ports
 	ReservedPorts []int
@@ -251,6 +263,7 @@ func Load(args []string) (Config, error) {
 		isoDirs                    stringList
 		stopGrace                  time.Duration
 		startupTimeout             time.Duration
+		noAutoQEMU                 bool
 	)
 	fs.StringVar(&addr, "addr", "", "listen address (alias of --listen)")
 	fs.StringVar(&listenAddr, "listen", "", "listen address, e.g. 0.0.0.0:8787")
@@ -272,6 +285,7 @@ func Load(args []string) (Config, error) {
 	fs.Var(&isoDirs, "iso-dir", "ISO search directory (repeatable)")
 	fs.DurationVar(&stopGrace, "stop-grace", 0, "graceful stop timeout, e.g. 60s")
 	fs.DurationVar(&startupTimeout, "startup-timeout", 0, "QMP startup timeout, e.g. 10s")
+	fs.BoolVar(&noAutoQEMU, "no-auto-qemu", false, "do not auto-install the managed QEMU")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -316,9 +330,18 @@ func Load(args []string) (Config, error) {
 	}
 	if set["qemu-bin"] {
 		cfg.QEMUBin = qemuBin
+		if strings.TrimSpace(qemuBin) != "" {
+			cfg.QEMUBinExplicit = true
+		}
 	}
 	if set["qemu-img"] {
 		cfg.QEMUImg = qemuImg
+		if strings.TrimSpace(qemuImg) != "" {
+			cfg.QEMUImgExplicit = true
+		}
+	}
+	if set["no-auto-qemu"] && noAutoQEMU {
+		cfg.AutoInstallQEMU = false
 	}
 	if set["firmware-code"] {
 		cfg.FirmwareCode = fwCode
@@ -374,8 +397,21 @@ func applyEnv(cfg *Config) error {
 	str("QM_STATE_DIR", &cfg.StateDir)
 	str("QM_VMS_DIR", &cfg.VMsDir)
 	str("QM_UTM_ROOT", &cfg.UTMRoot)
-	str("QM_QEMU_BIN", &cfg.QEMUBin)
-	str("QM_QEMU_IMG", &cfg.QEMUImg)
+	if v := strings.TrimSpace(os.Getenv("QM_QEMU_BIN")); v != "" {
+		cfg.QEMUBin = v
+		cfg.QEMUBinExplicit = true
+	}
+	if v := strings.TrimSpace(os.Getenv("QM_QEMU_IMG")); v != "" {
+		cfg.QEMUImg = v
+		cfg.QEMUImgExplicit = true
+	}
+	if v := strings.TrimSpace(os.Getenv("QM_AUTO_QEMU")); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid QM_AUTO_QEMU %q: want true/false", v)
+		}
+		cfg.AutoInstallQEMU = enabled
+	}
 	str("QM_FIRMWARE_CODE", &cfg.FirmwareCode)
 	str("QM_FIRMWARE_VARS", &cfg.FirmwareVars)
 	str("QM_VNCVIEWER", &cfg.VNCViewer)

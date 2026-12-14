@@ -102,6 +102,7 @@ const refs = {
   importRoot: $("import-root"),
   importScan: $("btn-scan"),
   importSummary: $("import-summary"),
+  importWarnings: $("import-warnings"),
   importCandidates: $("import-candidates"),
   importResult: $("import-result"),
   importSelected: $("btn-import-selected"),
@@ -1716,6 +1717,8 @@ async function openImport() {
   state.importCandidates = [];
   state.importSelected = new Set();
   clear(refs.importCandidates);
+  refs.importWarnings.hidden = true;
+  clear(refs.importWarnings);
   refs.importSummary.textContent = "";
   refs.importResult.hidden = true;
   clear(refs.importResult);
@@ -1771,6 +1774,8 @@ function renderImportTable() {
 async function scanImport() {
   refs.importScan.disabled = true;
   refs.importSummary.textContent = "扫描中…";
+  refs.importWarnings.hidden = true;
+  clear(refs.importWarnings);
   try {
     const data = await api.scan(refs.importRoot.value.trim());
     state.importCandidates = data.candidates ?? [];
@@ -1779,6 +1784,13 @@ async function scanImport() {
         .filter((c) => !c.error && !c.already_imported && !c.duplicate_of)
         .map((c) => c.path),
     );
+    const warnings = data.warnings ?? [];
+    if (warnings.length) {
+      refs.importWarnings.hidden = false;
+      for (const warning of warnings) {
+        refs.importWarnings.appendChild(el("div", "warn-text", warning));
+      }
+    }
     refs.importSummary.textContent =
       `扫描 ${data.scanned} 个目标，${data.unique} 个唯一，耗时 ${data.duration_ms} ms`;
     renderImportTable();

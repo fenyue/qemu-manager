@@ -13,30 +13,31 @@ import (
 // optional; empty strings and nil slices keep the built-in default. Paths are
 // resolved relative to the config file so a copied bundle stays self-contained.
 type fileConfig struct {
-	Listen         string   `json:"listen"`
-	Addr           string   `json:"addr"`
-	TLS            *bool    `json:"tls"`
-	TLSCert        string   `json:"tls_cert"`
-	TLSKey         string   `json:"tls_key"`
-	TLSHosts       []string `json:"tls_hosts"`
-	StateDir       string   `json:"state_dir"`
-	VMsDir         string   `json:"vms_dir"`
-	UTMRoot        string   `json:"utm_root"`
-	QEMUBin        string   `json:"qemu_bin"`
-	QEMUImg        string   `json:"qemu_img"`
-	FirmwareCode   string   `json:"firmware_code"`
-	FirmwareVars   string   `json:"firmware_vars"`
-	VNCViewer      string   `json:"vnc_viewer"`
-	Lsof           string   `json:"lsof"`
-	Ps             string   `json:"ps"`
-	Plutil         string   `json:"plutil"`
-	ISODirs        []string `json:"iso_dirs"`
-	DriversDir     string   `json:"drivers_dir"`
-	LANIP          string   `json:"lan_ip"`
-	StopGrace      string   `json:"stop_grace"`
-	StartupTimeout string   `json:"startup_timeout"`
-	LogTailDefault *int     `json:"log_tail_default"`
-	LogTailMax     *int     `json:"log_tail_max"`
+	Listen          string   `json:"listen"`
+	Addr            string   `json:"addr"`
+	TLS             *bool    `json:"tls"`
+	TLSCert         string   `json:"tls_cert"`
+	TLSKey          string   `json:"tls_key"`
+	TLSHosts        []string `json:"tls_hosts"`
+	StateDir        string   `json:"state_dir"`
+	VMsDir          string   `json:"vms_dir"`
+	UTMRoot         string   `json:"utm_root"`
+	QEMUBin         string   `json:"qemu_bin"`
+	QEMUImg         string   `json:"qemu_img"`
+	AutoInstallQEMU *bool    `json:"auto_install_qemu"`
+	FirmwareCode    string   `json:"firmware_code"`
+	FirmwareVars    string   `json:"firmware_vars"`
+	VNCViewer       string   `json:"vnc_viewer"`
+	Lsof            string   `json:"lsof"`
+	Ps              string   `json:"ps"`
+	Plutil          string   `json:"plutil"`
+	ISODirs         []string `json:"iso_dirs"`
+	DriversDir      string   `json:"drivers_dir"`
+	LANIP           string   `json:"lan_ip"`
+	StopGrace       string   `json:"stop_grace"`
+	StartupTimeout  string   `json:"startup_timeout"`
+	LogTailDefault  *int     `json:"log_tail_default"`
+	LogTailMax      *int     `json:"log_tail_max"`
 }
 
 // configPathFromArgs finds --config without parsing the full flag set, so the
@@ -106,16 +107,42 @@ func readConfigFile(path string) (fileConfig, error) {
 		&fc.QEMUBin, &fc.QEMUImg, &fc.FirmwareCode, &fc.FirmwareVars,
 		&fc.VNCViewer, &fc.Lsof, &fc.Ps, &fc.Plutil, &fc.DriversDir,
 	} {
-		if *p != "" && !filepath.IsAbs(*p) {
+		if *p == "" {
+			continue
+		}
+		*p = expandTildePath(*p)
+		if !filepath.IsAbs(*p) {
 			*p = filepath.Join(base, *p)
 		}
 	}
 	for i, dir := range fc.ISODirs {
-		if dir != "" && !filepath.IsAbs(dir) {
-			fc.ISODirs[i] = filepath.Join(base, dir)
+		if dir == "" {
+			continue
 		}
+		dir = expandTildePath(dir)
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(base, dir)
+		}
+		fc.ISODirs[i] = dir
 	}
 	return fc, nil
+}
+
+// expandTildePath expands "~" and "~/" before relative-path resolution.
+// Without this, "~/VMs" in config.json becomes <configdir>/~/VMs, which never
+// exists; the import dialog already accepts ~ and config must behave the same.
+func expandTildePath(path string) string {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if path == "~" {
+		return home
+	}
+	return filepath.Join(home, path[2:])
 }
 
 func applyFile(cfg *Config, fc fileConfig) error {
@@ -139,8 +166,17 @@ func applyFile(cfg *Config, fc fileConfig) error {
 	setString(&cfg.StateDir, fc.StateDir)
 	setString(&cfg.VMsDir, fc.VMsDir)
 	setString(&cfg.UTMRoot, fc.UTMRoot)
+	if strings.TrimSpace(fc.QEMUBin) != "" {
+		cfg.QEMUBinExplicit = true
+	}
+	if strings.TrimSpace(fc.QEMUImg) != "" {
+		cfg.QEMUImgExplicit = true
+	}
 	setString(&cfg.QEMUBin, fc.QEMUBin)
 	setString(&cfg.QEMUImg, fc.QEMUImg)
+	if fc.AutoInstallQEMU != nil {
+		cfg.AutoInstallQEMU = *fc.AutoInstallQEMU
+	}
 	setString(&cfg.FirmwareCode, fc.FirmwareCode)
 	setString(&cfg.FirmwareVars, fc.FirmwareVars)
 	setString(&cfg.VNCViewer, fc.VNCViewer)

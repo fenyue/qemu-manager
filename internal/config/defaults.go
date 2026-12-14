@@ -40,13 +40,17 @@ func platformDefaults() (Config, error) {
 		LogTailDefault: 200,
 		LogTailMax:     2000,
 		DriversDir:     firstDir(filepath.Join(base, "drivers"), "drivers"),
+		// The managed qemu/ download is gated on darwin in cmd/qemu-manager;
+		// keeping the default true here lets a copied bundle work on first run
+		// without a config.json.
+		AutoInstallQEMU: true,
 	}
 
 	switch runtime.GOOS {
 	case "darwin":
 		cfg.StateDir = filepath.Join(home, "Library", "Application Support", "QemuManager")
 		cfg.VMsDir = "/Volumes/data/qemu-manager/vms"
-		cfg.UTMRoot = "/Volumes/data/utm"
+		cfg.UTMRoot = defaultUTMRoot(home)
 		cfg.ISODirs = []string{
 			"/Volumes/data/isos",
 			"/Volumes/data/utm",
@@ -223,6 +227,41 @@ func resolveData(name, base string, knownDirs []string) string {
 func isRegular(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && st.Mode().IsRegular()
+}
+
+// defaultUTMRoot prefers a UTM directory that actually contains a .utm bundle;
+// an empty App Store container must not hide the direct-download location. If
+// none has bundles, the first existing directory (or the App Store path) is the
+// fallback so a fresh machine gets a concrete default and a readable warning.
+func defaultUTMRoot(home string) string {
+	candidates := []string{
+		filepath.Join(home, "Library", "Containers", "com.utmapp.UTM", "Data", "Documents"),
+		filepath.Join(home, "Virtual Machines.localized"),
+		"/Volumes/data/utm",
+	}
+	for _, dir := range candidates {
+		if hasUTMBundle(dir) {
+			return dir
+		}
+	}
+	if dir := firstDir(candidates...); dir != "" {
+		return dir
+	}
+	return candidates[0]
+}
+
+// hasUTMBundle reports whether dir directly contains a *.utm directory.
+func hasUTMBundle(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasSuffix(entry.Name(), ".utm") {
+			return true
+		}
+	}
+	return false
 }
 
 func firstDir(candidates ...string) string {

@@ -85,8 +85,9 @@ func printUsage(w io.Writer) {
                                              从 stdin 读取一行新密码并写入 auth.json
   qemu-manager local-token [--data <state-dir>]
                                              打印本机管理口令（删除虚拟机用）
-  qemu-manager install-qemu [--from <prefix>|--url <zip/tar.gz>] [--dest <dir>] [--force]
-                                             把 QEMU 打包到可执行文件旁的 qemu/ 目录
+  qemu-manager install-qemu [--auto|--from <prefix>|--url <zip/tar.gz>] [--dest <dir>] [--force]
+                                             把 QEMU 装到可执行文件旁的 qemu/ 目录
+                                             （--auto：下载固定版本 QEMU 10.2.2）
   qemu-manager version                       版本信息
 
 常用 flags（flags > 环境变量 > config.json > 默认值）:
@@ -96,6 +97,10 @@ func printUsage(w io.Writer) {
   --data <state-dir>                         # 别名 --state-dir
   --vms-dir <dir> --utm-root <dir> --iso-dir <dir> --drivers-dir <dir>
   --qemu-bin <path> --qemu-img <path> --vncviewer <path>
+  --no-auto-qemu                            禁用首次运行自动下载自带 QEMU（macOS）
+
+macOS 上 serve 首次运行会把固定版本 QEMU 10.2.2 下载到可执行文件旁 qemu/；
+显式 --qemu-bin/QM_QEMU_BIN/qemu_bin 优先，可用 --no-auto-qemu 关闭自动下载。
 
 dry-run 退出码: 0 成功; 1 参数/IO 错误; 2 VM 不存在; 3 blocked/broken。
 `)

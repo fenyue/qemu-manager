@@ -18,7 +18,7 @@ go vet ./...
 echo "==> go test ./..."
 go test ./...
 
-VERSION="${QM_VERSION:-0.1.0}"
+VERSION="${QM_VERSION:-0.1.1}"
 COMMIT="${QM_COMMIT:-dev}"
 BUILD_DATE="${QM_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 

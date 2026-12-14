@@ -21,7 +21,7 @@ var managedDeviceModels = []string{
 	"virtio-9p-", "virtiofs", "vfio-", "ivshmem",
 	"vhost-user-", "vhost-vsock", "vhost-scsi",
 	"scsi-generic", "nvme",
-	"virtio-blk-pci", "virtio-net-pci", "virtio-gpu-pci",
+	"virtio-blk-pci", "virtio-net-pci", "virtio-net-device", "virtio-gpu-pci",
 	"virtio-keyboard-pci", "virtio-tablet-pci",
 	"usb-storage", "qemu-xhci",
 	"intel-hda", "hda-duplex",

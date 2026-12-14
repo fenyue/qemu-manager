@@ -70,11 +70,17 @@ qemu-manager/                 # 发行目录
 
   ```bash
   ./qemu-manager install-qemu                  # macOS：从 Homebrew 打包（含 dylib 重写与重新签名）
-  ./qemu-manager install-qemu --from /path/to/qemu-prefix
+  ./qemu-manager install-qemu --auto           # macOS：下载固定版本 QEMU 10.2.2（SHA256 校验）
+  ./qemu-manager install-qemu --from /path/to/qemu-prefix   # 已安装前缀或带 lib/ 的自包含前缀；原始 bottle 解包目录请用 --url
   ./qemu-manager install-qemu --url https://.../qemu-<os>-<arch>.tar.gz
   ```
 
   打包后的 `qemu/bin/qemu-system-*` 不依赖 `/opt/homebrew` 绝对路径（`otool -L` 验证为 0 个绝对依赖），可随发行目录一起复制。
+- **管理器自带 QEMU**：macOS 首次运行 `serve` 时，若可执行文件旁没有 `qemu/bin/qemu-system-<arch>`（或版本不是固定的 10.2.2），会自动把固定版本 **QEMU 10.2.2**（Homebrew bottle，下载后校验 SHA256）装到 `qemu/`，并把 `qemu_bin`/`qemu_img` 指向那里；之后启动的虚拟机都用这份 QEMU。首次启动会同步等待下载完成（几分钟），期间 Web 服务尚未监听；后续启动不再等待。版本故意不跟最新：QEMU 11.x 的 HVF 会无条件 `hv_vm_unmap`，在 SIP/AMFI 被放宽的机器上会被内核直接 SIGKILL（`EXC_GUARD`）。
+- `install-qemu --auto` 手动触发同一流程，与 `--from`/`--url` 互斥；只复制宿主架构的 `qemu-system-*` 和 `qemu-img`，`qemu/` 通常几百 MB。重签名会保留 `com.apple.security.hypervisor`（HVF 必需）。
+- 自动下载会复用目标机器上已有的 Homebrew 依赖库（capstone、gnutls 等）。**完全没有 Homebrew/QEMU 的机器**建议直接复制发行包里的 `qemu/` 目录：本仓库交付的离线包解压后约 374 MB，不再需要网络或 Homebrew。
+- 自动下载失败（没网、没有 Homebrew、系统版本没有对应 bottle、版本不符且重装失败）只打印告警，服务继续用现有 QEMU（系统 QEMU 或 `qemu/` 里的旧版本），不会阻断启动。
+- **切回系统 QEMU**：在 `config.json` 写 `"qemu_bin": "/opt/homebrew/bin/qemu-system-aarch64"`（或设 `QM_QEMU_BIN`/`--qemu-bin`）即视为显式配置，自动安装不再接管，日志会提示“管理器自带 QEMU 未启用”；也可用 `"auto_install_qemu": false`、`QM_AUTO_QEMU=false` 或 `--no-auto-qemu` 只关闭自动下载。
 - `start.sh` / `start.cmd` 只是 `serve` 的薄封装：没有 config.json 也能启动；传参追加在末尾，可临时覆盖。
 
 ## 2. 首次构建与前台运行
@@ -322,7 +328,7 @@ QM_PASSWORD='建议至少8位的密码' ./bin/qemu-manager serve --listen 0.0.0.
 | X11 客户机分辨率只有一种 | 客户机只暴露首选分辨率；在设置里改 `xres/yres` 后重启生效。 |
 | 8787 被占用 | 先停前台 `serve`；`lsof -nP -iTCP:8787 -sTCP:LISTEN`。 |
 | LaunchAgent 反复重启 | 看 `~/Library/Logs/qemu-manager.err`；常见原因是端口占用或状态目录权限。 |
-| QEMU 启动即退出 | 看 `~/Library/Application Support/QemuManager/run/<id>/qemu.log`。 |
+| QEMU 启动即退出 | 看 `~/Library/Application Support/QemuManager/run/<id>/qemu.log`。若详情里带 `signal=SIGKILL/SIGBUS`，多为 macOS HVF 内核 guard：查看 `~/Library/Logs/DiagnosticReports` 下 qemu-system 的报告，并运行 `install-qemu --auto` 使用管理器自带的 QEMU 10.2.2。 |
 | 启动约 10 秒后报 `QMP 未就绪`，`qemu.log` 无报错 | 多半是 macOS 的“可移除宗卷”授权弹窗未处理；点“允许”，或把管理器二进制加入“完全磁盘访问”。见第 3 节。 |
 | vms.json 损坏 | 服务会回退 `vms.json.bak`；两者都坏时返回 `store_corrupt`，先备份再人工处理，不会覆盖。 |
 | 删了 token | 停止服务后删除 `state/token`，下次启动自动生成；页面刷新即可。 |
@@ -344,7 +350,7 @@ qemu-manager install-service [--dry-run] [--bin <path>] [--listen ...] [--tls ..
 qemu-manager uninstall-service [--dry-run]
 printf 'new-password\n' | qemu-manager set-password [--data <state-dir>]
 qemu-manager local-token [--data <state-dir>]   # 打印本机管理口令（删除 VM 用）
-qemu-manager install-qemu [--from <prefix>|--url <zip|tar.gz>] [--dest <dir>] [--force]
+qemu-manager install-qemu [--auto|--from <prefix>|--url <zip|tar.gz>] [--dest <dir>] [--force]
 qemu-manager version
 ```
 
@@ -383,7 +389,7 @@ bash -n scripts/*.sh
 ./scripts/build-dist.sh             # 六个平台便携包（dist/*.zip）
 ```
 
-`scripts/build-dist.sh` 设置 `BUNDLE_HOST_QEMU=1` 时会给宿主平台包内置一份可搬迁 QEMU（约 700 MB）；否则解压后运行 `install-qemu`。
+`scripts/build-dist.sh` 设置 `BUNDLE_HOST_QEMU=1` 时会给宿主平台包内置一份可搬迁 QEMU（约 374 MB）；macOS 宿主走 `install-qemu --auto`，固定打包 10.2.2 而不是开发机 Homebrew 里的版本；否则解压后运行 `install-qemu`。
 
 完整端到端验收（UTM 手动停止/恢复、导入、启停、改内存、新建/删除、hash 不变、LaunchAgent）见 `docs/acceptance.md`（设计与实施拆分在 `docs/design.md`、`docs/plan.md`）。编码阶段不会真实执行 `install-service`/`uninstall-service`，也不会启动 QEMU。
 
