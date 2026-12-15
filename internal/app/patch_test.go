@@ -12,6 +12,37 @@ import (
 	"qemu-manager/internal/utm"
 )
 
+func TestPatchNetworkModeBridged(t *testing.T) {
+	svc, _, st, cfg := newTestService(t)
+	seedVM(t, st, cfg, nil)
+
+	view, err := svc.Patch(context.Background(), testVMID, PatchRequest{
+		NetworkMode: stringPtr("bridged"),
+	})
+	if err != nil {
+		t.Fatalf("Patch bridged: %v", err)
+	}
+	if view.Network == nil || view.Network.Mode != "bridged" {
+		t.Fatalf("network = %+v", view.Network)
+	}
+	if view.Network.Bridge != cfg.BridgedInterface {
+		t.Fatalf("bridge = %q, want %q", view.Network.Bridge, cfg.BridgedInterface)
+	}
+	if len(view.Network.HostFwd) != 0 {
+		t.Fatalf("bridged view must hide hostfwd: %+v", view.Network.HostFwd)
+	}
+
+	view, err = svc.Patch(context.Background(), testVMID, PatchRequest{
+		NetworkMode: stringPtr("user"),
+	})
+	if err != nil {
+		t.Fatalf("Patch user: %v", err)
+	}
+	if view.Network.Mode != "user" || len(view.Network.HostFwd) == 0 {
+		t.Fatalf("switch back to user lost hostfwd: %+v", view.Network)
+	}
+}
+
 func TestPatchBasic(t *testing.T) {
 	svc, mgr, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, func(vm *store.VM) {

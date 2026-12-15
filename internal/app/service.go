@@ -517,26 +517,35 @@ func networkView(n *store.Network, lanIP string, guestIPs []string, ipState stri
 	}
 	lanAccess := n.LANAccessEnabled()
 	sshHost := "127.0.0.1"
-	if lanAccess && lanIP != "" {
+	if strings.EqualFold(strings.TrimSpace(n.Mode), "bridged") {
+		// Bridged guests own a LAN address; there is no host forward to point at.
+		sshHost = ""
+		if len(guestIPs) > 0 {
+			sshHost = guestIPs[0]
+		}
+	} else if lanAccess && lanIP != "" {
 		sshHost = lanIP
 	}
 	out := &NetworkView{
 		Mode:         n.Mode,
 		OriginalMode: n.OriginalMode,
 		Hardware:     n.Hardware,
+		Bridge:       n.Bridge,
 		MAC:          n.MAC,
 		HostFwd:      make([]HostFwdView, 0, len(n.HostFwd)),
 		LANAccess:    lanAccess,
 		SSHHost:      sshHost,
 		SSHPortAuto:  sshPortAuto,
 	}
-	for _, f := range n.HostFwd {
-		out.HostFwd = append(out.HostFwd, HostFwdView{
-			Protocol:  f.Protocol,
-			Host:      f.HostAddress,
-			HostPort:  f.HostPort,
-			GuestPort: f.GuestPort,
-		})
+	if !strings.EqualFold(strings.TrimSpace(n.Mode), "bridged") {
+		for _, f := range n.HostFwd {
+			out.HostFwd = append(out.HostFwd, HostFwdView{
+				Protocol:  f.Protocol,
+				Host:      f.HostAddress,
+				HostPort:  f.HostPort,
+				GuestPort: f.GuestPort,
+			})
+		}
 	}
 	if ipState == qemu.IPStateOK || ipState == qemu.IPStateUnavailable ||
 		ipState == qemu.IPStateNoChannel || ipState == qemu.IPStateChannelDown ||

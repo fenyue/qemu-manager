@@ -164,9 +164,17 @@ func ValidateVM(vm *VM) error {
 	}
 
 	if n := vm.Network; n != nil {
-		if n.Mode != "user" {
-			return qmerr.New("unsupported_network_mode", 400, "首版网络只支持 user NAT").
+		switch n.Mode {
+		case "user", "bridged":
+		default:
+			return qmerr.New("unsupported_network_mode", 400,
+				"网络模式只支持 user 或 bridged").
 				WithDetail("field", "network.mode")
+		}
+		if n.Bridge != "" && (len(n.Bridge) > 32 ||
+			strings.ContainsAny(n.Bridge, " \t/\\")) {
+			return qmerr.New("invalid_argument", 400, "桥接接口名非法").
+				WithDetail("field", "network.bridge")
 		}
 		if n.MAC != "" && !macPattern.MatchString(n.MAC) {
 			return qmerr.New("invalid_argument", 400, "MAC 地址格式非法").WithDetail("field", "network.mac")

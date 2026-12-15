@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the manager version reported by the CLI and /api/health.
-const Version = "0.1.1"
+const Version = "0.2.2"
 
 // Range is an inclusive TCP port range.
 type Range struct {
@@ -88,6 +88,13 @@ type Config struct {
 	// (see internal/qemudist) into <exe>/qemu. Disabled by --no-auto-qemu or
 	// QM_AUTO_QEMU=false.
 	AutoInstallQEMU bool
+
+	// Bridged networking on macOS is provided by the root socket_vmnet daemon.
+	// The manager never elevates privileges: it only runs socket_vmnet_client
+	// against the daemon's unix socket.
+	BridgedInterface  string
+	SocketVMNetClient string
+	SocketVMNetSocket string
 
 	Ports         Ports
 	ReservedPorts []int
@@ -264,6 +271,9 @@ func Load(args []string) (Config, error) {
 		stopGrace                  time.Duration
 		startupTimeout             time.Duration
 		noAutoQEMU                 bool
+		bridgeIf                   string
+		socketVMNetClient          string
+		socketVMNetSocket          string
 	)
 	fs.StringVar(&addr, "addr", "", "listen address (alias of --listen)")
 	fs.StringVar(&listenAddr, "listen", "", "listen address, e.g. 0.0.0.0:8787")
@@ -286,6 +296,9 @@ func Load(args []string) (Config, error) {
 	fs.DurationVar(&stopGrace, "stop-grace", 0, "graceful stop timeout, e.g. 60s")
 	fs.DurationVar(&startupTimeout, "startup-timeout", 0, "QMP startup timeout, e.g. 10s")
 	fs.BoolVar(&noAutoQEMU, "no-auto-qemu", false, "do not auto-install the managed QEMU")
+	fs.StringVar(&bridgeIf, "bridge-if", "", "macOS bridged interface (default en0)")
+	fs.StringVar(&socketVMNetClient, "socket-vmnet-client", "", "socket_vmnet_client path")
+	fs.StringVar(&socketVMNetSocket, "socket-vmnet-socket", "", "socket_vmnet daemon socket path")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -342,6 +355,15 @@ func Load(args []string) (Config, error) {
 	}
 	if set["no-auto-qemu"] && noAutoQEMU {
 		cfg.AutoInstallQEMU = false
+	}
+	if set["bridge-if"] {
+		cfg.BridgedInterface = bridgeIf
+	}
+	if set["socket-vmnet-client"] {
+		cfg.SocketVMNetClient = socketVMNetClient
+	}
+	if set["socket-vmnet-socket"] {
+		cfg.SocketVMNetSocket = socketVMNetSocket
 	}
 	if set["firmware-code"] {
 		cfg.FirmwareCode = fwCode
@@ -412,6 +434,9 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.AutoInstallQEMU = enabled
 	}
+	str("QM_BRIDGE_IF", &cfg.BridgedInterface)
+	str("QM_SOCKET_VMNET_CLIENT", &cfg.SocketVMNetClient)
+	str("QM_SOCKET_VMNET_SOCKET", &cfg.SocketVMNetSocket)
 	str("QM_FIRMWARE_CODE", &cfg.FirmwareCode)
 	str("QM_FIRMWARE_VARS", &cfg.FirmwareVars)
 	str("QM_VNCVIEWER", &cfg.VNCViewer)
@@ -461,6 +486,20 @@ func (c Config) Validate() error {
 		return fmt.Errorf("--tls-cert 与 --tls-key 必须同时提供或同时留空")
 	}
 	for name, p := range map[string]string{"tls cert": c.TLSCert, "tls key": c.TLSKey} {
+		if p != "" && !filepath.IsAbs(p) {
+			return fmt.Errorf("%s path must be absolute, got %q", name, p)
+		}
+	}
+	if strings.TrimSpace(c.BridgedInterface) == "" {
+		return fmt.Errorf("bridge_if 不能为空")
+	}
+	if strings.ContainsAny(c.BridgedInterface, " \t/\\") {
+		return fmt.Errorf("bridge_if %q 不是合法的网络接口名", c.BridgedInterface)
+	}
+	for name, p := range map[string]string{
+		"socket_vmnet_client": c.SocketVMNetClient,
+		"socket_vmnet_socket": c.SocketVMNetSocket,
+	} {
 		if p != "" && !filepath.IsAbs(p) {
 			return fmt.Errorf("%s path must be absolute, got %q", name, p)
 		}

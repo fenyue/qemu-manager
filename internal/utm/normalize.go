@@ -574,12 +574,24 @@ func normalizeNetwork(nets []plistNetwork, notes *[]string) *store.Network {
 	}
 	src := nets[0]
 	originalMode := strings.TrimSpace(src.Mode)
+	mode := "user"
+	if strings.EqualFold(originalMode, "bridged") {
+		mode = "bridged"
+	}
 	lanAccess := true
+	bridge := strings.TrimSpace(src.BridgeInterface)
+	switch strings.ToLower(bridge) {
+	case "", "default", "automatic":
+		// UTM's "Default" means let the hypervisor pick; use the manager's
+		// configured bridge_if instead of passing a non-interface name.
+		bridge = ""
+	}
 	network := &store.Network{
-		Mode:         "user",
+		Mode:         mode,
 		OriginalMode: originalMode,
 		Hardware:     strings.TrimSpace(src.Hardware),
 		MAC:          strings.TrimSpace(src.MacAddress),
+		Bridge:       bridge,
 		LANAccess:    &lanAccess,
 	}
 	if network.Hardware == "" {
@@ -595,46 +607,56 @@ func normalizeNetwork(nets []plistNetwork, notes *[]string) *store.Network {
 		addNote(notes, "UTM MAC 非法或缺失，已生成 52:54:00 前缀的 MAC")
 	}
 
-	sshAdded := false
-	for _, pf := range src.PortForward {
-		if !strings.EqualFold(strings.TrimSpace(pf.Protocol), "TCP") && pf.Protocol != "" {
-			addNote(notes, fmt.Sprintf("未迁移 %s 端口转发 %d->%d", pf.Protocol, pf.HostPort, pf.GuestPort))
-			continue
+	if mode == "bridged" {
+		if len(src.PortForward) > 0 {
+			addNote(notes, fmt.Sprintf("桥接模式不使用端口转发，已忽略 %d 条", len(src.PortForward)))
 		}
-		if pf.GuestPort == 22 {
-			if sshAdded {
+	} else {
+		sshAdded := false
+		for _, pf := range src.PortForward {
+			if !strings.EqualFold(strings.TrimSpace(pf.Protocol), "TCP") && pf.Protocol != "" {
+				addNote(notes, fmt.Sprintf("未迁移 %s 端口转发 %d->%d", pf.Protocol, pf.HostPort, pf.GuestPort))
 				continue
 			}
-			if pf.HostAddress != "" && pf.HostAddress != "127.0.0.1" {
-				addNote(notes, fmt.Sprintf("原 SSH 转发绑定 %s，已统一改为 127.0.0.1", pf.HostAddress))
+			if pf.GuestPort == 22 {
+				if sshAdded {
+					continue
+				}
+				if pf.HostAddress != "" && pf.HostAddress != "127.0.0.1" {
+					addNote(notes, fmt.Sprintf("原 SSH 转发绑定 %s，已统一改为 127.0.0.1", pf.HostAddress))
+				}
+				network.HostFwd = append(network.HostFwd, store.HostFwd{
+					Protocol:    "tcp",
+					HostAddress: "127.0.0.1",
+					HostPort:    0, // app allocates from the SSH range
+					GuestPort:   22,
+				})
+				sshAdded = true
+				continue
 			}
+			addNote(notes, fmt.Sprintf("未迁移端口转发 %d->%d（首版只迁移 SSH/22）", pf.HostPort, pf.GuestPort))
+		}
+		if !sshAdded {
 			network.HostFwd = append(network.HostFwd, store.HostFwd{
 				Protocol:    "tcp",
 				HostAddress: "127.0.0.1",
-				HostPort:    0, // app allocates from the SSH range
+				HostPort:    0,
 				GuestPort:   22,
 			})
-			sshAdded = true
-			continue
+			addNote(notes, "已自动添加 SSH 转发（NAT 模式需要）")
 		}
-		addNote(notes, fmt.Sprintf("未迁移端口转发 %d->%d（首版只迁移 SSH/22）", pf.HostPort, pf.GuestPort))
-	}
-	if !sshAdded {
-		network.HostFwd = append(network.HostFwd, store.HostFwd{
-			Protocol:    "tcp",
-			HostAddress: "127.0.0.1",
-			HostPort:    0,
-			GuestPort:   22,
-		})
-		addNote(notes, "已自动添加 SSH 转发（NAT 模式需要）")
 	}
 	switch strings.ToLower(originalMode) {
-	case "shared", "bridged":
-		addNote(notes, fmt.Sprintf("原网络模式 %s 已映射为 user NAT；局域网入站需二期 socket_vmnet", originalMode))
+	case "bridged":
+		addNote(notes, "原网络模式 Bridged 已启用桥接；启动前需安装并运行 socket_vmnet")
+	case "shared":
+		addNote(notes, fmt.Sprintf("原网络模式 %s 已映射为 user NAT", originalMode))
 	case "emulated":
 		// Already user-mode NAT semantics.
 	default:
-		addNote(notes, fmt.Sprintf("未知网络模式 %q，已映射为 user NAT", originalMode))
+		if mode != "bridged" {
+			addNote(notes, fmt.Sprintf("未知网络模式 %q，已映射为 user NAT", originalMode))
+		}
 	}
 	return network
 }

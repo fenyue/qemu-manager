@@ -514,6 +514,50 @@ func TestBuildPlanSharedNAT(t *testing.T) {
 	}
 }
 
+func TestBuildPlanBridged(t *testing.T) {
+	cfg := testConfig(t)
+	vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+	vm.Network.Mode = "bridged"
+	vm.Network.Bridge = "en0"
+	vm.Network.HostFwd = nil
+
+	dir := t.TempDir()
+	cfg.SocketVMNetClient = writeTestFile(t, filepath.Join(dir, "socket_vmnet_client"), "#!/bin/sh\n")
+	cfg.SocketVMNetSocket = filepath.Join(dir, "socket_vmnet.bridged.en0")
+	if err := os.WriteFile(cfg.SocketVMNetSocket, nil, 0o600); err != nil {
+		t.Fatalf("write socket: %v", err)
+	}
+	plan, err := BuildPlan(cfg, vm)
+	if err != nil {
+		t.Fatalf("build plan: %v", err)
+	}
+	if len(plan.Argv) < 3 || plan.Argv[0] != cfg.SocketVMNetClient || plan.Argv[1] != cfg.SocketVMNetSocket {
+		t.Fatalf("argv must start with client + socket: %v", plan.Argv)
+	}
+	if !containsArg(plan.Argv, "socket,id=net0,fd=3") {
+		t.Fatalf("missing socket netdev: %v", plan.Argv)
+	}
+	if strings.Contains(strings.Join(plan.Argv, " "), "hostfwd") {
+		t.Fatalf("bridged argv must not carry hostfwd: %v", plan.Argv)
+	}
+	if plan.SSHHostPort != 0 {
+		t.Fatalf("bridged SSHHostPort = %d, want 0", plan.SSHHostPort)
+	}
+}
+
+func TestBuildPlanBridgedMissingService(t *testing.T) {
+	cfg := testConfig(t)
+	vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+	vm.Network.Mode = "bridged"
+	vm.Network.Bridge = "en0"
+	dir := t.TempDir()
+	cfg.SocketVMNetClient = writeTestFile(t, filepath.Join(dir, "socket_vmnet_client"), "#!/bin/sh\n")
+	cfg.SocketVMNetSocket = filepath.Join(dir, "missing.sock")
+	if _, err := BuildPlan(cfg, vm); !qmerr.IsCode(err, "network_unavailable") {
+		t.Fatalf("err = %v, want network_unavailable", err)
+	}
+}
+
 func TestBuildPlanBlocked(t *testing.T) {
 	cfg := testConfig(t)
 	vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})

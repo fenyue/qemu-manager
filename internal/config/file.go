@@ -25,6 +25,9 @@ type fileConfig struct {
 	QEMUBin         string   `json:"qemu_bin"`
 	QEMUImg         string   `json:"qemu_img"`
 	AutoInstallQEMU *bool    `json:"auto_install_qemu"`
+	BridgeInterface string   `json:"bridge_if"`
+	SocketVMNet     string   `json:"socket_vmnet_client"`
+	SocketVMNetSock string   `json:"socket_vmnet_socket"`
 	FirmwareCode    string   `json:"firmware_code"`
 	FirmwareVars    string   `json:"firmware_vars"`
 	VNCViewer       string   `json:"vnc_viewer"`
@@ -177,6 +180,9 @@ func applyFile(cfg *Config, fc fileConfig) error {
 	if fc.AutoInstallQEMU != nil {
 		cfg.AutoInstallQEMU = *fc.AutoInstallQEMU
 	}
+	setString(&cfg.BridgedInterface, fc.BridgeInterface)
+	setString(&cfg.SocketVMNetClient, fc.SocketVMNet)
+	setString(&cfg.SocketVMNetSocket, fc.SocketVMNetSock)
 	setString(&cfg.FirmwareCode, fc.FirmwareCode)
 	setString(&cfg.FirmwareVars, fc.FirmwareVars)
 	setString(&cfg.VNCViewer, fc.VNCViewer)

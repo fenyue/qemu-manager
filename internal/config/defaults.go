@@ -44,6 +44,10 @@ func platformDefaults() (Config, error) {
 		// keeping the default true here lets a copied bundle work on first run
 		// without a config.json.
 		AutoInstallQEMU: true,
+		// Bridged mode is opt-in per VM; en0 is the usual macOS LAN interface.
+		BridgedInterface: "en0",
+		SocketVMNetClient: resolveExecutable("socket_vmnet_client", base,
+			[]string{"/opt/homebrew/opt/socket_vmnet/bin", "/usr/local/opt/socket_vmnet/bin", "/opt/socket_vmnet/bin"}),
 	}
 
 	switch runtime.GOOS {

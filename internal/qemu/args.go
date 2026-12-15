@@ -378,40 +378,90 @@ func BuildPlan(cfg config.Config, vm *store.VM) (LaunchPlan, error) {
 				fmt.Sprintf("网卡型号 %q 不受支持（virtio-net-pci/virtio-net-device/e1000e）", hw)).WithDetail("field", "network.hardware")
 		}
 		argv = append(argv, "-device", hw+",mac="+n.MAC+",netdev=net0")
-		netdev := "user,id=net0"
-		for _, fwd := range n.HostFwd {
-			if fwd.Protocol != "tcp" {
-				return plan, qmerr.New("invalid_argument", 400,
-					fmt.Sprintf("首版只支持 TCP 转发，收到 %q", fwd.Protocol)).WithDetail("protocol", fwd.Protocol)
-			}
-			if fwd.HostPort < cfg.Ports.SSH.Start || fwd.HostPort > cfg.Ports.SSH.End {
-				return plan, qmerr.New("invalid_port", 409,
-					fmt.Sprintf("SSH 主机端口 %d 未分配或不在 %s", fwd.HostPort, cfg.Ports.SSH)).
-					WithDetail("port", fwd.HostPort)
-			}
-			if fwd.GuestPort < 1 || fwd.GuestPort > 65535 {
-				return plan, qmerr.New("invalid_argument", 400, "guest 端口非法").
-					WithDetail("guest_port", fwd.GuestPort)
-			}
-			host := strings.TrimSpace(fwd.HostAddress)
-			if host != "" && host != "127.0.0.1" && host != lanIP {
-				return plan, qmerr.New("invalid_argument", 400,
-					fmt.Sprintf("端口转发绑定地址 %q 不受支持（仅 127.0.0.1 或局域网地址）", host)).
-					WithDetail("host", host)
-			}
-			netdev += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:%d", fwd.HostPort, fwd.GuestPort)
-			if lanIP != "" {
-				netdev += fmt.Sprintf(",hostfwd=tcp:%s:%d-:%d", lanIP, fwd.HostPort, fwd.GuestPort)
-			}
-			if plan.SSHHostPort == 0 && fwd.GuestPort == 22 {
-				plan.SSHHostPort = fwd.HostPort
-			}
+		mode := strings.ToLower(strings.TrimSpace(n.Mode))
+		if mode == "" {
+			mode = "user"
 		}
-		argv = append(argv, "-netdev", netdev)
-		switch strings.ToLower(strings.TrimSpace(n.OriginalMode)) {
-		case "shared", "bridged":
+		switch mode {
+		case "user":
+			netdev := "user,id=net0"
+			for _, fwd := range n.HostFwd {
+				if fwd.Protocol != "tcp" {
+					return plan, qmerr.New("invalid_argument", 400,
+						fmt.Sprintf("首版只支持 TCP 转发，收到 %q", fwd.Protocol)).WithDetail("protocol", fwd.Protocol)
+				}
+				if fwd.HostPort < cfg.Ports.SSH.Start || fwd.HostPort > cfg.Ports.SSH.End {
+					return plan, qmerr.New("invalid_port", 409,
+						fmt.Sprintf("SSH 主机端口 %d 未分配或不在 %s", fwd.HostPort, cfg.Ports.SSH)).
+						WithDetail("port", fwd.HostPort)
+				}
+				if fwd.GuestPort < 1 || fwd.GuestPort > 65535 {
+					return plan, qmerr.New("invalid_argument", 400, "guest 端口非法").
+						WithDetail("guest_port", fwd.GuestPort)
+				}
+				host := strings.TrimSpace(fwd.HostAddress)
+				if host != "" && host != "127.0.0.1" && host != lanIP {
+					return plan, qmerr.New("invalid_argument", 400,
+						fmt.Sprintf("端口转发绑定地址 %q 不受支持（仅 127.0.0.1 或局域网地址）", host)).
+						WithDetail("host", host)
+				}
+				netdev += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:%d", fwd.HostPort, fwd.GuestPort)
+				if lanIP != "" {
+					netdev += fmt.Sprintf(",hostfwd=tcp:%s:%d-:%d", lanIP, fwd.HostPort, fwd.GuestPort)
+				}
+				if plan.SSHHostPort == 0 && fwd.GuestPort == 22 {
+					plan.SSHHostPort = fwd.HostPort
+				}
+			}
+			argv = append(argv, "-netdev", netdev)
+			if strings.EqualFold(strings.TrimSpace(n.OriginalMode), "bridged") {
+				plan.Warnings = append(plan.Warnings,
+					"该虚拟机原为 UTM Bridged，当前仍是 user NAT；停止后可在设置里切换为桥接")
+			}
+		case "bridged":
+			if runtime.GOOS != "darwin" {
+				return plan, qmerr.New("unsupported_network_mode", 400,
+					"桥接模式仅支持 macOS（socket_vmnet）").WithDetail("field", "network.mode")
+			}
+			bridge := strings.TrimSpace(n.Bridge)
+			if bridge == "" {
+				bridge = strings.TrimSpace(cfg.BridgedInterface)
+			}
+			if bridge == "" {
+				return plan, qmerr.New("network_unavailable", 503,
+					"桥接模式缺少网络接口：请设置 bridge_if 或 network.bridge").
+					WithDetail("field", "network.bridge")
+			}
+			client := strings.TrimSpace(cfg.SocketVMNetClient)
+			if client == "" || !fileExists(client) {
+				return plan, qmerr.New("network_unavailable", 503,
+					fmt.Sprintf("桥接模式需要 socket_vmnet_client，未找到 %q；请先运行“启用桥接网络”脚本或 brew install socket_vmnet", client)).
+					WithDetail("socket_vmnet_client", client)
+			}
+			socket := strings.TrimSpace(cfg.SocketVMNetSocket)
+			if socket == "" {
+				socket = "/var/run/socket_vmnet.bridged." + bridge
+			}
+			if !pathExists(socket) {
+				return plan, qmerr.New("network_unavailable", 503,
+					fmt.Sprintf("桥接服务未运行：%s 不存在；请先启用 socket_vmnet bridged %s", socket, bridge)).
+					WithDetail("socket", socket)
+			}
+			argv = append(argv, "-netdev", "socket,id=net0,fd=3")
+			// socket_vmnet_client connects to the root daemon and execs QEMU with
+			// the socket on fd 3; PID, process group and QMP remain QEMU's.
+			argv = append([]string{client, socket}, argv...)
 			plan.Warnings = append(plan.Warnings,
-				fmt.Sprintf("原网络模式 %s 已映射为 user NAT；局域网入站需二期 socket_vmnet", n.OriginalMode))
+				fmt.Sprintf("桥接模式：客户机通过 %s 获取局域网 IP，hostfwd 已禁用", bridge))
+		default:
+			return plan, qmerr.New("invalid_argument", 400,
+				fmt.Sprintf("网络模式 %q 不受支持（user/bridged）", n.Mode)).
+				WithDetail("field", "network.mode")
+		}
+		switch strings.ToLower(strings.TrimSpace(n.OriginalMode)) {
+		case "shared":
+			plan.Warnings = append(plan.Warnings,
+				fmt.Sprintf("原网络模式 %s 已映射为 user NAT", n.OriginalMode))
 		}
 	}
 	if lanWarning != "" {
@@ -596,6 +646,16 @@ func fileExists(path string) bool {
 	}
 	st, err := os.Stat(path)
 	return err == nil && st.Mode().IsRegular()
+}
+
+// pathExists accepts any filesystem object: the socket_vmnet daemon endpoint
+// is a unix socket, not a regular file.
+func pathExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func sanitizeQEMUName(name, id string) string {

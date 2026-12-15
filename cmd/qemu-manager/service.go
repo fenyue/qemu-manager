@@ -14,8 +14,9 @@ import (
 )
 
 type serviceOptions struct {
-	bin    string
-	dryRun bool
+	bin              string
+	dryRun           bool
+	skipLocalNetwork bool
 }
 
 func runInstallService(args []string, stdout, stderr io.Writer) int {
@@ -26,7 +27,10 @@ func runInstallService(args []string, stdout, stderr io.Writer) int {
 	var opts serviceOptions
 	rest, err := splitCustomFlags(args,
 		map[string]*string{"--bin": &opts.bin},
-		map[string]*bool{"--dry-run": &opts.dryRun},
+		map[string]*bool{
+			"--dry-run":            &opts.dryRun,
+			"--skip-local-network": &opts.skipLocalNetwork,
+		},
 	)
 	if err != nil {
 		fmt.Fprintf(stderr, "install-service: %v\n", err)
@@ -98,6 +102,13 @@ func runInstallService(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "install-service: %v\n", err)
 		return exitError
 	}
+	if !opts.dryRun && !opts.skipLocalNetwork {
+		fmt.Fprintln(stdout, "==> macOS 本地网络权限")
+		if code := runSetupLocalNetwork([]string{"--auto", "--quiet"}, stdout, stderr); code != exitOK {
+			fmt.Fprintln(stderr,
+				"警告：本地网络放行未完成，NAT 客户机可能无法访问局域网。可稍后运行：qemu-manager setup-local-network")
+		}
+	}
 	return exitOK
 }
 
@@ -165,10 +176,14 @@ launchctl bootstrap/enable/kickstart gui/<uid>。真实安装拒绝 /Volumes 下
   --dry-run       只打印 plist 路径/内容与将执行的 launchctl 命令
   --bin <path>    指定要常驻的二进制（默认当前可执行文件）
   --listen/--addr/--manager-port  写入 ProgramArguments
+  --skip-local-network  安装后不自动配置 macOS 本地网络放行
 
 未显式指定监听地址时，模板按外部模式安装：--listen 0.0.0.0:8787 --tls。
 切回本机模式：install-service --listen 127.0.0.1:8787（不加 --tls）。
 --tls --tls-cert --tls-key --tls-host 会原样透传。
+
+macOS 真实安装后会运行 setup-local-network：自动检测当前局域网网段并提示
+管理员授权；写入后需重启 macOS 才生效。不需要时可加 --skip-local-network。
 
 真实安装会先 bootout 旧 job（未加载时忽略），可重复执行。
 `)

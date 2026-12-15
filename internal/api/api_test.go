@@ -274,7 +274,7 @@ func TestHealthListAndSystem(t *testing.T) {
 			}, nil
 		},
 		systemFn: func(context.Context) (app.SystemInfo, error) {
-			return app.SystemInfo{Version: "0.1.1", QEMU: app.SystemTool{OK: true}}, nil
+			return app.SystemInfo{Version: "0.2.0", QEMU: app.SystemTool{OK: true}}, nil
 		},
 	}
 	handler := newTestHandler(t, backend)

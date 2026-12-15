@@ -381,28 +381,51 @@ function renderNetworkCard(vm) {
     appendOverview(card);
     return;
   }
+  const bridged = net.mode === "bridged";
   const ssh = (net.hostfwd ?? []).find((fwd) => fwd.guest_port === 22);
-  const sshHost = net.ssh_host || "127.0.0.1";
   const ips = net.ip_state === "ok" || net.ip_state === "user_net" ? net.guest_ips ?? [] : [];
+  const sshHost = bridged ? ips[0] || "" : net.ssh_host || "127.0.0.1";
   const lanAllowed = net.lan_access !== false;
+  const sshValue = bridged
+    ? ips.length
+      ? `${ips[0]}:22`
+      : "等待客户机 IP"
+    : ssh
+      ? `${sshHost}:${ssh.host_port} → 22`
+      : "未启用";
   kvRows(card, [
-    { label: "模式", value: net.mode === "user" ? "user (NAT)" : net.mode || "—" },
+    {
+      label: "模式",
+      value: bridged
+        ? `桥接 (${net.bridge || "en0"})`
+        : net.mode === "user"
+          ? "user (NAT)"
+          : net.mode || "—",
+    },
     ips.length
       ? { label: "客户机 IP", value: ips.join(" · "), mono: true }
       : { label: "客户机 IP", value: guestIpLine(vm) || "—" },
     { label: "MAC", value: net.mac || "—", mono: true },
     {
       label: "SSH 转发",
-      value: ssh ? `${sshHost}:${ssh.host_port} → 22` : "未启用",
-      mono: Boolean(ssh),
+      value: sshValue,
+      mono: Boolean(ssh) || bridged,
     },
     {
       label: "局域网访问",
       value: lanAllowed ? `已允许${vm.lan_ip ? ` · 本机 ${vm.lan_ip}` : ""}` : "仅回环",
     },
   ]);
-  const sshAddr = ssh?.host_port ? `${sshHost}:${ssh.host_port}` : "";
-  card.appendChild(connectionRow(vm, "ssh", "SSH", sshAddr, "未启用；输入端口可启用"));
+  const sshAddr = bridged ? (ips.length ? `${ips[0]}:22` : "") : ssh?.host_port ? `${sshHost}:${ssh.host_port}` : "";
+  card.appendChild(
+    connectionRow(
+      vm,
+      "ssh",
+      "SSH",
+      sshAddr,
+      bridged ? "等待客户机上报 IP" : "未启用；输入端口可启用",
+    ),
+  );
   const vncHost = vm.display?.bind_host || "127.0.0.1";
   const vncAddr = vm.display?.vnc_port ? `${vncHost}:${vm.display.vnc_port}` : "";
   card.appendChild(connectionRow(vm, "vnc", "VNC", vncAddr, "未分配"));
@@ -429,6 +452,15 @@ function renderNetworkCard(vm) {
         "div",
         "card-detail",
         "网络模式：QEMU 内网（NAT），局域网无法直连客户机，请使用连接地址中的转发端口",
+      ),
+    );
+  }
+  if (bridged) {
+    card.appendChild(
+      el(
+        "div",
+        "card-detail",
+        "网络模式：桥接，客户机直接获取局域网 IP；需要 socket_vmnet bridged 服务",
       ),
     );
   }
@@ -1447,11 +1479,14 @@ async function openSettings() {
   );
   $("settings-input").value = vm.input || "usb";
   $("settings-audio").checked = Boolean(vm.audio);
-  $("settings-net-mode").value = "user (NAT)";
+  $("settings-net-mode").value = vm.network?.mode === "bridged" ? "bridged" : "user";
+  $("settings-net-mode").disabled = !vm.network;
   $("settings-net-original").value = vm.network?.original_mode || "—";
   $("settings-net-mac").value = vm.network?.mac || "";
+  const bridged = vm.network?.mode === "bridged";
   const ssh = (vm.network?.hostfwd ?? []).find((fwd) => fwd.guest_port === 22);
   $("settings-ssh").checked = Boolean(ssh);
+  $("settings-ssh").disabled = bridged || !vm.network;
   const sshPort = ssh?.host_port ?? 0;
   const sshAuto = vm.network?.ssh_port_auto !== false;
   fillPortSelect(
@@ -1460,6 +1495,8 @@ async function openSettings() {
     sshAuto ? 0 : sshPort,
     sshAuto && sshPort ? `自动分配（当前 ${sshPort}）` : "自动分配",
   );
+  $("settings-ssh-port").disabled = bridged || !$("settings-ssh").checked;
+  syncSettingsNetworkMode();
   $("settings-lan-access").checked = vm.network ? vm.network.lan_access !== false : true;
   $("settings-lan-access").disabled = !vm.network;
   $("settings-extra").value = (vm.extra_args ?? []).join("\n");
@@ -1566,6 +1603,14 @@ function switchSettingsTab(name) {  for (const tab of document.querySelectorAll(
   }
 }
 
+// 桥接模式没有宿主机端口转发：SSH 直接访问客户机 IP:22，设置里禁用转发项。
+function syncSettingsNetworkMode() {
+  const noNet = $("settings-net-mode").disabled;
+  const bridged = $("settings-net-mode").value === "bridged";
+  $("settings-ssh").disabled = noNet || bridged;
+  $("settings-ssh-port").disabled = noNet || bridged || !$("settings-ssh").checked;
+}
+
 // 读取设置弹窗表单的当前值。取值与基线比对共用这一份字段清单：数值字段
 // 一律 Number 化（"4" 与 4 不会误判为变化），条件字段在不可用/未勾选时记
 // null，保证 openSettings 存下的基线与提交时的取值形态完全同形可比。
@@ -1591,6 +1636,7 @@ function readSettingsForm(vm) {
     ssh_host_port: sshChecked ? Number($("settings-ssh-port").value) : null,
     boot_mode: refs.bootWrap.hidden ? null : refs.bootMode.value,
     lan_access: vm.network ? $("settings-lan-access").checked : null,
+    network_mode: vm.network ? $("settings-net-mode").value : null,
     // "__keep__" 是“不改 CD”的哨兵，不进入 PATCH。
     cd_iso: cdValue === "__clear__" || (cdValue && cdValue !== "__keep__") ? cdValue : "__keep__",
     extra_args: $("settings-extra")
@@ -1657,6 +1703,7 @@ async function submitSettings(event) {
     "ssh_host_port",
     "boot_mode",
     "lan_access",
+    "network_mode",
     "extra_args",
     "notes",
   ]) {
@@ -2029,6 +2076,8 @@ function bindEvents() {
   refs.importScan.addEventListener("click", scanImport);
   refs.importSelected.addEventListener("click", submitImport);
   refs.settingsForm.addEventListener("submit", submitSettings);
+  $("settings-net-mode").addEventListener("change", syncSettingsNetworkMode);
+  $("settings-ssh").addEventListener("change", syncSettingsNetworkMode);
   refs.resetDefaults.addEventListener("click", resetUTMDefaults);
   refs.deleteButton.addEventListener("click", submitDelete);
   refs.deleteDisks.addEventListener("change", updateDeleteState);

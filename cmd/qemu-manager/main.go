@@ -51,6 +51,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runLocalToken(args[1:], stdout, stderr)
 	case "install-qemu":
 		return runInstallQEMU(args[1:], stdout, stderr)
+	case "setup-local-network":
+		return runSetupLocalNetwork(args[1:], stdout, stderr)
 	case "version":
 		return runVersion(stdout)
 	case "help", "-h", "--help":
@@ -88,6 +90,8 @@ func printUsage(w io.Writer) {
   qemu-manager install-qemu [--auto|--from <prefix>|--url <zip/tar.gz>] [--dest <dir>] [--force]
                                              把 QEMU 装到可执行文件旁的 qemu/ 目录
                                              （--auto：下载固定版本 QEMU 10.2.2）
+  qemu-manager setup-local-network [--dry-run|--print] [--gui|--terminal] [--subnet <cidr>]
+                                             macOS：按当前网段放行本地网络（需管理员，重启生效）
   qemu-manager version                       版本信息
 
 常用 flags（flags > 环境变量 > config.json > 默认值）:

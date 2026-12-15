@@ -128,8 +128,10 @@ func (b *Bundle) Candidate() Candidate {
 		cand.addWarning("QEMU.Hypervisor=false，将使用 TCG 软件模拟（较慢）")
 	}
 	switch strings.ToLower(strings.TrimSpace(cand.NetworkMode)) {
-	case "shared", "bridged":
-		cand.addWarning(fmt.Sprintf("原网络模式 %s 将映射为 user NAT；局域网入站需二期 socket_vmnet", cand.NetworkMode))
+	case "bridged":
+		cand.addWarning("原网络模式 Bridged：导入后为桥接模式，启动前需安装并运行 socket_vmnet")
+	case "shared":
+		cand.addWarning("原网络模式 Shared 将映射为 user NAT")
 	case "emulated":
 		cand.addWarning("原网络模式 Emulated 本身即 user NAT")
 	}

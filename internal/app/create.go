@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -87,8 +88,12 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (VMView, error)
 	if networkMode == "" {
 		networkMode = "user"
 	}
-	if networkMode != "user" && networkMode != "none" {
-		return VMView{}, qmerr.New("invalid_argument", 400, "网络模式必须是 user 或 none").
+	if networkMode != "user" && networkMode != "none" && networkMode != "bridged" {
+		return VMView{}, qmerr.New("invalid_argument", 400, "网络模式必须是 user、bridged 或 none").
+			WithDetail("field", "network_mode")
+	}
+	if networkMode == "bridged" && runtime.GOOS != "darwin" {
+		return VMView{}, qmerr.New("invalid_argument", 400, "桥接模式仅支持 macOS（socket_vmnet）").
 			WithDetail("field", "network_mode")
 	}
 	sshPort := req.SSHPort
@@ -238,12 +243,14 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (VMView, error)
 			lanAccess = req.LANAccess
 		}
 		vm.Network = &store.Network{
-			Mode:      "user",
+			Mode:      networkMode,
 			Hardware:  "virtio-net-pci",
 			MAC:       mac,
 			LANAccess: lanAccess,
 		}
-		if req.SSHForward == nil || *req.SSHForward {
+		if networkMode == "bridged" {
+			vm.Network.Bridge = strings.TrimSpace(s.cfg.BridgedInterface)
+		} else if req.SSHForward == nil || *req.SSHForward {
 			vm.Network.HostFwd = []store.HostFwd{{
 				Protocol:    "tcp",
 				HostAddress: "127.0.0.1",

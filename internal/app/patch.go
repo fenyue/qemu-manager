@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -187,6 +188,27 @@ func (s *Service) applyPatch(ctx context.Context, vm *store.VM, req PatchRequest
 		vm.Network.LANAccess = boolPtr(*req.LANAccess)
 		if vm.Source == store.SourceUTM {
 			vm.Overrides.LANAccess = boolPtr(*req.LANAccess)
+		}
+	}
+	if req.NetworkMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.NetworkMode))
+		switch mode {
+		case "user", "bridged":
+		default:
+			return qmerr.New("invalid_argument", 400, "网络模式必须是 user 或 bridged").
+				WithDetail("field", "network_mode")
+		}
+		if mode == "bridged" && runtime.GOOS != "darwin" {
+			return qmerr.New("invalid_argument", 400, "桥接模式仅支持 macOS（socket_vmnet）").
+				WithDetail("field", "network_mode")
+		}
+		if vm.Network == nil {
+			return qmerr.New("invalid_argument", 400, "该虚拟机没有网卡，无法切换网络模式").
+				WithDetail("field", "network_mode")
+		}
+		vm.Network.Mode = mode
+		if mode == "bridged" && strings.TrimSpace(vm.Network.Bridge) == "" {
+			vm.Network.Bridge = strings.TrimSpace(s.cfg.BridgedInterface)
 		}
 	}
 	if req.CDISO != nil {
@@ -423,7 +445,7 @@ func patchHasFields(req PatchRequest) bool {
 		req.SSHForward != nil || req.SSHHostPort != nil || req.XRes != nil ||
 		req.YRes != nil || req.Input != nil || req.Audio != nil ||
 		req.CDISO != nil || req.ExtraArgs != nil || req.Notes != nil ||
-		req.LANAccess != nil || req.ClearStartBlock
+		req.LANAccess != nil || req.NetworkMode != nil || req.ClearStartBlock
 }
 
 // portOnlyPatch allows the connection-card port editors and the notes editor
@@ -439,7 +461,7 @@ func portOnlyPatch(req PatchRequest) bool {
 		req.CPUModel == nil && req.Accel == nil && req.SSHForward == nil &&
 		req.XRes == nil && req.YRes == nil && req.Input == nil &&
 		req.Audio == nil && req.CDISO == nil && req.ExtraArgs == nil &&
-		req.LANAccess == nil && req.BootMode == nil &&
+		req.LANAccess == nil && req.NetworkMode == nil && req.BootMode == nil &&
 		!req.ClearStartBlock && req.StartBlock == nil && !req.ResetUTMDefaults
 }
 

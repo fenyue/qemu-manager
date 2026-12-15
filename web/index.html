@@ -128,6 +128,7 @@
         <label class="field">网络
           <select id="create-network">
             <option value="user" selected>user NAT（可出站 + 端口转发）</option>
+            <option value="bridged">桥接（socket_vmnet，局域网直连）</option>
             <option value="none">无网卡</option>
           </select>
         </label>
@@ -292,7 +293,10 @@
       <section class="tab-panel" data-panel="network" hidden>
         <div class="grid2">
           <label class="field">模式
-            <input id="settings-net-mode" type="text" value="user (NAT)" disabled>
+            <select id="settings-net-mode">
+              <option value="user">user NAT（可出站 + 端口转发）</option>
+              <option value="bridged">桥接（socket_vmnet，局域网直连）</option>
+            </select>
           </label>
           <label class="field">原 UTM 模式
             <input id="settings-net-original" type="text" disabled>
@@ -307,7 +311,8 @@
         <label class="check"><input id="settings-ssh" type="checkbox"> 启用 SSH 端口转发（guest 22）</label>
         <label class="check"><input id="settings-lan-access" type="checkbox"> 允许局域网访问 VNC/SSH（仅限可信局域网）</label>
         <p class="hint">SSH 端口选“自动分配”时，启动遇到占用会自动更换；手动选择后固定不变。</p>
-        <p class="hint">首版网络固定为 user NAT；Shared/Bridged 原网段与其它端口转发为二期功能。VNC 无密码，请只在可信局域网开启。</p>
+        <p class="hint">桥接模式需要 macOS 上已安装并运行 socket_vmnet 的 bridged 服务；切换后客户机通过 DHCP 获取局域网 IP，SSH 直接用该 IP:22，不再使用宿主机端口转发。</p>
+        <p class="hint">VNC 无密码，请只在可信局域网开启。</p>
       </section>
 
       <section class="tab-panel" data-panel="advanced" hidden>

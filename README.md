@@ -200,7 +200,7 @@ stat -f '%m %z %N' '/Volumes/data/utm/2403-5902.utm/config.plist'
 - **设置**：常规设置仅停止时可改；连接地址卡里的 VNC/SSH 端口可随时改，运行中修改只影响下一次启动。内存/vCPU/CPU 型号/加速器/分辨率/VNC/SSH 端口/输入设备都是下拉选择，另有“自定义”选项保留已有值。端口下拉默认选“自动分配（当前 N）”，此时启动遇到外部占用会自动换端口；手动选定具体端口后该端口固定不变，被占用会返回 409 并提示占用者，需要自己改。导入 VM 的端口修改保存在 `vms.json` 的 overrides 中，不回写 UTM；可“恢复 UTM 默认”（端口会回到自动分配，但保留当前端口号）。
 - **备注**：编辑弹窗可按行维护备注，通过 `PATCH /api/vms/{id}` 的 `notes` 字段整表替换（不传=不改、空数组=清空）；每行去掉首尾空白、跳过空行，最多 20 条、单条 ≤200 字、合计 ≤2000 字，超限返回 400。运行中也可改（和端口一样只改记录，不影响正在运行的虚拟机）；导入 UTM 时留下的迁移说明（如“Shared 已映射为 user NAT”）也在同一份备注里，可自由增删。
 - **允许启动（解除禁用）**：导入时检测到设备可能不受支持（TPM、非 virtio-gpu 显示）的虚拟机会被“禁用启动”，列表与详情副标题显示“已禁用启动”和原因。详情页对停止中的禁用虚拟机提供“允许启动”按钮：弹窗列明原禁用原因并提示风险，确认后清除禁用（只解除不加深，没有“设为禁用”入口）；成功后启动按钮恢复可用。导入时的自动判定保留，“恢复 UTM 默认”会重新计算禁用状态。
-- **新建**：机型、内存、vCPU、磁盘容量、磁盘总线（virtio/NVMe）、VNC、网络（user NAT/无网卡）、ISO 目录与镜像、SSH 客户机端口、局域网访问均为下拉/预设；默认 2048 MiB、2 vCPU、40 GiB qcow2、UEFI、user NAT + SSH 转发。磁盘位于 `VMS_DIR/<id>/`。
+- **新建**：机型、内存、vCPU、磁盘容量、磁盘总线（virtio/NVMe）、VNC、网络（user NAT/桥接/无网卡）、ISO 目录与镜像、SSH 客户机端口、局域网访问均为下拉/预设；默认 2048 MiB、2 vCPU、40 GiB qcow2、UEFI、user NAT + SSH 转发。磁盘位于 `VMS_DIR/<id>/`。
 - **选 ISO**：创建对话框可直接扫描任意 ISO 目录（`GET /api/isos?root=`），也可手填路径；ISO 作为只读 CD，`bootindex=0`，数据盘 `bootindex=1`。
 - **9000 机型**：机型下拉选“华为 9000C / 麒麟 2403”或“华为 9000X / UOS 1070”，自动带内核、initrd、安装(live)命令行、`virt,highmem=on`、NVMe/virtio 磁盘、对应网卡与 pci-serial；选择 ISO 即可装，装好后可在高级设置改运行模式。驱动缺失时下拉会标注并拒绝创建。
 - **删除**：只有本机（浏览器通过 `127.0.0.1`/`localhost` 访问）才能删除虚拟机，并且要在删除弹窗里输入本机管理口令。口令是状态目录里 `local-token` 文件的内容（0600），在本机终端执行 `qemu-manager local-token --data <状态目录>` 获取；勾选“在本浏览器记住”后下次会自动带出。经隧道、反向代理或虚拟机内程序转发进来的请求会被拒绝（403 `delete_forbidden`），也不显示删除按钮。所有来源都可勾选“同时删除虚拟机磁盘”：新建 VM 删除其管理器磁盘目录；UTM 导入 VM 删除整个 bundle 目录（删除前校验全部磁盘路径都在 bundle 内，任一在外即整体拒绝，400 `disk_path_guard`）；便携导入 VM 只逐个删除引用的磁盘文件（目录保留）。不勾选时只移除管理器记录。
@@ -213,7 +213,7 @@ stat -f '%m %z %N' '/Volumes/data/utm/2403-5902.utm/config.plist'
 - UTM 4.6.x 的 QEMU/aarch64/virt bundle 导入（原地只读）。
 - UEFI（pflash code/vars）与 direct kernel boot（`-kernel/-initrd/-append`）。
 - VirtIO / NVMe / USB 磁盘与 CD；只读盘/CD。
-- user NAT、SSH hostfwd（回环 + 可选局域网双绑定）、串口 TCP server、RNG、balloon、virtio/USB 输入（USB 仅 tablet+keyboard）。
+- user NAT（默认）、macOS 桥接（socket_vmnet）、SSH hostfwd（回环 + 可选局域网双绑定）、串口 TCP server、RNG、balloon、virtio/USB 输入（USB 仅 tablet+keyboard）。
 - 文本剪贴板（`qemu-vdagent` + 客户机 `spice-vdagent`）。
 - 网页内 noVNC 控制台（8787 同端口 WebSocket 代理，HTTPS 下自动 `wss`）。
 - 单端口外部访问：自签 HTTPS + 登录密码 + cookie 会话，回环访问免登录。
@@ -226,9 +226,34 @@ stat -f '%m %z %N' '/Volumes/data/utm/2403-5902.utm/config.plist'
 - 客户机 IP 显示：QGA 通道 + QEMU 用户网络兜底 + 每 5 秒查询缓存（装 `qemu-guest-agent` 时最准确；未装时尝试从 QEMU 网络侧探测；Windows 通道运行时未实测）。
 - 管理器重启接管已有 QEMU（PID + 命令行 + QMP 校验；Windows 缺 `ps` 时不做接管）。
 
+### macOS 本地网络权限（user NAT 访问局域网）
+
+macOS 15 起，LaunchAgent 启动的第三方 QEMU 访问局域网会被“本地网络隐私”拦截：客户机在 `10.0.2.0/24` 时，连宿主机自己的地址可以，连路由器或其他局域网机器会超时。管理器提供 `setup-local-network`：自动检测当前物理网卡的 IPv4 网段（不写死，`192.168.x`、`10.x` 都适用），合并进 `com.apple.network.local-network` 的 `AllowedEthernetLocalNetworkAddresses` / `AllowedWiFiLocalNetworkAddresses`；已有条目保留，已覆盖时静默跳过；需要 root 时，有终端就用终端 `sudo` 提示，没有终端就弹 macOS 管理员授权框（可用 `--gui`/`--terminal` 强制）。
+
+`start.sh`（macOS）和 `install-service`（macOS）会自动调用；设置 `QM_SKIP_LOCAL_NETWORK=1` 或给 `install-service` 加 `--skip-local-network` 可跳过。手动检查/配置：
+
+```bash
+./qemu-manager setup-local-network --dry-run   # 只看检测到的网段和将执行的命令
+./qemu-manager setup-local-network --print     # 只打印 sudo 命令
+./qemu-manager setup-local-network --gui       # 弹管理员授权框
+./qemu-manager setup-local-network             # 自动选择授权方式并写入
+```
+
+写入后必须重启 macOS 才生效；重启前 NAT 客户机仍无法访问局域网。这两个系统键从 macOS 15.5 起提供；更早的 15.x 请升级系统，或在“系统设置 → 隐私与安全性 → 本地网络”里手动允许。系统级放行会让所有程序都能访问该网段，请只写实际局域网网段，不要写 `0.0.0.0/0`。Linux/Windows 没有这个限制，命令只打印说明并以 0 退出。桥接模式走 socket_vmnet 的 root 守护进程，不受此限制。
+
+### macOS 桥接网络（socket_vmnet）
+
+默认仍是 user NAT：客户机在 `10.0.2.0/24`，macOS 上先按上一节放行本地网络后，可以出站访问局域网/互联网；局域网不能主动连客户机，入站要靠 hostfwd。需要客户机直接拥有局域网 IP 时：
+
+1. 运行 `scripts/enable-bridged-network.sh en0`（把 `en0` 换成实际网卡）；脚本用 Homebrew 安装 `socket_vmnet`，写一个 root launchd 服务并启动。需要输入 sudo 密码。
+2. 在虚拟机“设置 → 网络 → 模式”选“桥接”，保存后启动；客户机通过 macOS vmnet 的 DHCP 获取 `en0` 所在局域网的 IP。
+3. 桥接模式不使用 hostfwd：SSH 直接连客户机 `IP:22`，VNC 仍走宿主机端口；客户机 IP 由 qemu-guest-agent 上报，未装 agent 时详情页会显示“等待客户机 IP”。
+4. 可配置项：`bridge_if`（默认 `en0`）、`socket_vmnet_client`、`socket_vmnet_socket`；环境变量 `QM_BRIDGE_IF`、`QM_SOCKET_VMNET_CLIENT`、`QM_SOCKET_VMNET_SOCKET`。
+5. 为什么不用 QEMU 自带 `-netdev vmnet-bridged`：它需要 Apple 限制性 entitlement `com.apple.vm.networking`，ad-hoc 签名拿不到；socket_vmnet 用 root 守护进程绕开这一点，QEMU 本身仍以普通用户运行。管理器不会自动提权或安装守护进程，缺失时启动前会报错并提示安装脚本。
+
 首版不支持（UI 会标“暂不支持”或直接拒绝）：
 
-- UTM Shared/Bridged 的原网段与局域网入站；只能用 NAT + hostfwd（二期 socket_vmnet）。
+- Windows/Linux 的桥接：socket_vmnet 只提供 macOS vmnet；这两个平台仍用 user NAT + hostfwd。
 - Windows 11 启动：缺 `swtpm`/TPM，且 GL 显示设备不支持；导入后 `blocked`。
 - 文件拖放/共享目录、USB 直通、SPICE 音频。
 - 客户机内部的实际内存占用：没有免代理、跨平台的现成来源；概览只显示已分配的配置值。
@@ -346,15 +371,16 @@ QM_PASSWORD='建议至少8位的密码' ./bin/qemu-manager serve --listen 0.0.0.
 qemu-manager serve [--config config.json] [--listen ...] [--tls ...] [--data ...]
 qemu-manager dry-run --vm <id> [--json] [--data ...]
 qemu-manager dry-run --utm /path/to/vm.utm [--json]
-qemu-manager install-service [--dry-run] [--bin <path>] [--listen ...] [--tls ...]
+qemu-manager install-service [--dry-run] [--bin <path>] [--listen ...] [--tls ...] [--skip-local-network]
 qemu-manager uninstall-service [--dry-run]
 printf 'new-password\n' | qemu-manager set-password [--data <state-dir>]
 qemu-manager local-token [--data <state-dir>]   # 打印本机管理口令（删除 VM 用）
 qemu-manager install-qemu [--auto|--from <prefix>|--url <zip|tar.gz>] [--dest <dir>] [--force]
+qemu-manager setup-local-network [--dry-run|--print] [--gui|--terminal] [--subnet <cidr>]
 qemu-manager version
 ```
 
-`install-service` 在 macOS 写 LaunchAgent；Linux 写 `~/.config/systemd/user/qemu-manager.service` 并 `systemctl --user enable --now`；Windows 写登录启动目录的 `qemu-manager.cmd`。不想装服务就直接用 `start.sh`/`start.cmd`。
+`install-service` 在 macOS 写 LaunchAgent；Linux 写 `~/.config/systemd/user/qemu-manager.service` 并 `systemctl --user enable --now`；Windows 写登录启动目录的 `qemu-manager.cmd`。不想装服务就直接用 `start.sh`/`start.cmd`。macOS 真实安装后会调用 `setup-local-network` 自动放行当前局域网（需要管理员授权，重启生效）；不需要时加 `--skip-local-network`。
 
 `dry-run` 只做 UTM 解析、端口内存填充和 argv 构建，不创建 vars、不探测端口、不启动 QEMU：
 

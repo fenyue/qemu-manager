@@ -103,6 +103,7 @@ type NetworkView struct {
 	Mode         string        `json:"mode"`
 	OriginalMode string        `json:"original_mode"`
 	Hardware     string        `json:"hardware"`
+	Bridge       string        `json:"bridge,omitempty"`
 	MAC          string        `json:"mac"`
 	HostFwd      []HostFwdView `json:"hostfwd"`
 	LANAccess    bool          `json:"lan_access"`
@@ -190,6 +191,7 @@ type PatchRequest struct {
 	ExtraArgs   *[]string `json:"extra_args"`
 	Notes       *[]string `json:"notes"`
 	LANAccess   *bool     `json:"lan_access"`
+	NetworkMode *string   `json:"network_mode"`
 	BootMode    *string   `json:"boot_mode"`
 	// ClearStartBlock lifts the import-time start gate. The API is one-way
 	// here: the gate can only be cleared, never set, through PATCH.

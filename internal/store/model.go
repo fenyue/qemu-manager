@@ -58,14 +58,17 @@ type HostFwd struct {
 	GuestPort   int    `json:"guest_port"`
 }
 
-// Network describes the single guest NIC. Mode is user in the MVP; the UTM
-// original is kept for display and future socket_vmnet support.
+// Network describes the single guest NIC. Mode is user (QEMU NAT) or bridged
+// (macOS socket_vmnet); the UTM original is kept for display.
 type Network struct {
-	Mode         string    `json:"mode"`
-	OriginalMode string    `json:"original_mode"`
-	Hardware     string    `json:"hardware"`
-	MAC          string    `json:"mac"`
-	HostFwd      []HostFwd `json:"hostfwd"`
+	Mode         string `json:"mode"`
+	OriginalMode string `json:"original_mode"`
+	Hardware     string `json:"hardware"`
+	MAC          string `json:"mac"`
+	// Bridge is the macOS interface for bridged mode (en0, bridge0, ...).
+	// Empty means the manager's configured default.
+	Bridge  string    `json:"bridge,omitempty"`
+	HostFwd []HostFwd `json:"hostfwd"`
 	// LANAccess allows VNC/SSH to bind the host's LAN address. Nil means true
 	// so records written before LAN support keep working.
 	LANAccess *bool `json:"lan_access,omitempty"`

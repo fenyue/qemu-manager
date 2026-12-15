@@ -284,14 +284,13 @@ func TestNormalizeTCG(t *testing.T) {
 	if vm.CPUModel != "cortex-a72" {
 		t.Fatalf("cpu model = %q, want cortex-a72", vm.CPUModel)
 	}
-	if vm.Network == nil || vm.Network.OriginalMode != "Bridged" {
+	if vm.Network == nil || vm.Network.OriginalMode != "Bridged" || vm.Network.Mode != "bridged" {
 		t.Fatalf("network = %+v", vm.Network)
 	}
-	if len(vm.Network.HostFwd) != 1 || vm.Network.HostFwd[0].HostPort != 0 ||
-		vm.Network.HostFwd[0].HostAddress != "127.0.0.1" {
-		t.Fatalf("hostfwd = %+v", vm.Network.HostFwd)
+	if len(vm.Network.HostFwd) != 0 {
+		t.Fatalf("bridged hostfwd = %+v, want none", vm.Network.HostFwd)
 	}
-	if !hasNote(vm.Notes, "已映射为 user NAT") {
+	if !hasNote(vm.Notes, "已启用桥接") {
 		t.Fatalf("notes = %v", vm.Notes)
 	}
 	if vm.Input != store.InputUSB {
@@ -384,7 +383,7 @@ func TestNormalizeSharedNetworkSSH(t *testing.T) {
 	if fwd.Protocol != "tcp" || fwd.HostAddress != "127.0.0.1" || fwd.HostPort != 0 || fwd.GuestPort != 22 {
 		t.Fatalf("hostfwd = %+v", fwd)
 	}
-	if !hasNote(vm.Notes, "已映射为 user NAT") || !hasNote(vm.Notes, "socket_vmnet") {
+	if !hasNote(vm.Notes, "已映射为 user NAT") {
 		t.Fatalf("notes = %v", vm.Notes)
 	}
 	if !hasNote(vm.Notes, "已自动添加 SSH 转发") {
