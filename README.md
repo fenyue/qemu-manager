@@ -4,7 +4,7 @@
 
 - **全平台**：macOS（HVF）、Linux（KVM/TCG）、Windows（WHPX/TCG），源码同一套，`GOOS/GOARCH` 交叉编译通过；Linux/Windows 上“显示”直接打开内置 noVNC。
 - **便携**：单个 Go 二进制（前端和 noVNC 已内嵌）+ 可选 `config.json` + `start.sh`/`start.cmd` + `qemu/` 子目录；`install-qemu` 可把本机 QEMU 打包成不依赖 Homebrew 的目录，或从 URL 解压。
-- 默认只监听 `127.0.0.1:8787`；可用 `--listen 0.0.0.0:8787 --tls` 在局域网/路由器转发下使用，HTTP API、Web UI、noVNC WebSocket 全部同端口。
+- 默认只监听 `127.0.0.1:8787`；可用 `--listen 0.0.0.0:8787 --tls` 在局域网/路由器转发下使用，HTTP API、Web UI、noVNC WebSocket 全部同端口；启用 `--tls` 后同一端口也接受明文 HTTP，并自动以 308 跳转到对应的 `https://` 地址。
 - 单 Go 二进制；唯一第三方依赖是 WebSocket 库 `github.com/coder/websocket`，noVNC 1.7.0 静态资源直接内嵌。
 - 导入是**原地只读引用**：不复制现有磁盘，不修改 `.utm` 里的 `config.plist`。
 - QMP 与串口只绑 loopback；VNC/SSH 默认绑本机私有 IPv4（导入与新建默认开启局域网访问），可在设置里关闭、改为只绑 loopback（不会绑 `0.0.0.0`）。对外只应开放 8787，QEMU 的 VNC/SSH 端口不直接暴露。
@@ -297,6 +297,8 @@ macOS 15 起，LaunchAgent 启动的第三方 QEMU 访问局域网会被“本�
 ./bin/qemu-manager serve --listen 0.0.0.0:8787 --tls \
   --tls-cert /path/cert.pem --tls-key /path/key.pem
 ```
+
+启用 `--tls` 后同一监听端口同时接受 HTTPS 与明文 HTTP：直接访问 `http://192.168.1.51:8787` 会收到 `308 Permanent Redirect`，跳转到保留主机、端口、路径与查询参数的 `https://192.168.1.51:8787/...`，明文请求不会进入登录、API、静态页或 WebSocket 处理；原有 HTTPS/HTTP/2 与 noVNC WebSocket 行为不变。
 
 首次启动后：
 

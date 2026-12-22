@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -165,20 +166,32 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 	fmt.Fprintf(stdout, "qemu-manager %s listening on %s://%s (state: %s)\n",
 		version, scheme, cfg.ListenAddr, cfg.StateDir)
 
+	handler := httpAPI.Handler()
+	var serveLn net.Listener = ln
 	httpSrv := &http.Server{
-		Handler:           httpAPI.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// WriteTimeout stays unset: noVNC WebSocket connections are long-lived
 		// and a server-wide write deadline would tear them down mid-session.
 	}
+	if cfg.TLS {
+		cert, loadErr := tls.LoadX509KeyPair(certPath, keyPath)
+		if loadErr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("load TLS certificate: %w", loadErr)
+		}
+		tlsCfg := &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"h2", "http/1.1"},
+		}
+		httpSrv.TLSConfig = tlsCfg
+		httpSrv.Handler = redirectHTTPToHTTPS(handler)
+		serveLn = newSniffListener(ln, tlsCfg.Clone())
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		if cfg.TLS {
-			errCh <- httpSrv.ServeTLS(ln, certPath, keyPath)
-			return
-		}
-		errCh <- httpSrv.Serve(ln)
+		errCh <- httpSrv.Serve(serveLn)
 	}()
 
 	select {
@@ -303,7 +316,7 @@ func printServeUsage(w io.Writer) {
 
 flags:
   --listen 0.0.0.0:8787        监听地址（回环为 127.0.0.1:8787）
-  --tls                        启用 HTTPS（非回环监听必须启用）
+  --tls                        启用 HTTPS（非回环监听必须启用；同端口也接受明文 HTTP 并 308 跳转到 HTTPS）
   --tls-cert <path>            自定义证书（与 --tls-key 成对；默认自签）
   --tls-key <path>             自定义私钥
   --tls-host <name>            追加证书 DNS SAN，可重复或逗号分隔
