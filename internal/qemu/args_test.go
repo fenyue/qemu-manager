@@ -133,7 +133,7 @@ func TestBuildPlanUEFI(t *testing.T) {
 		"-name", "2403-5902",
 		"-uuid", testVMID,
 		"-nodefaults", "-no-user-config", "-display", "none",
-		"-vnc", "127.0.0.1:10,share=ignore",
+		"-vnc", "127.0.0.1:10,share=ignore,lossy=on",
 		"-qmp", "unix:" + cfg.QMPSocket(testVMID) + ",server=on,wait=off",
 		"-pidfile", cfg.PIDFile(testVMID),
 		"-drive", "if=pflash,format=raw,unit=0,file=" + cfg.FirmwareCode + ",readonly=on,file.locking=off",
@@ -178,7 +178,7 @@ func TestBuildPlanUEFI(t *testing.T) {
 	if !containsArg(argv, "-nodefaults") || !containsArg(argv, "-display") {
 		t.Fatalf("nodefaults/display missing")
 	}
-	if got := argAfter(t, argv, "-vnc"); got != "127.0.0.1:10,share=ignore" {
+	if got := argAfter(t, argv, "-vnc"); got != "127.0.0.1:10,share=ignore,lossy=on" {
 		t.Fatalf("vnc = %q", got)
 	}
 	if got := argAfter(t, argv, "-qmp"); !strings.Contains(got, "unix:"+cfg.QMPSocket(testVMID)+",server=on,wait=off") {
@@ -299,7 +299,7 @@ func TestBuildPlanDirectKernel(t *testing.T) {
 		"-name", "2403-5902",
 		"-uuid", vm.ID,
 		"-nodefaults", "-no-user-config", "-display", "none",
-		"-vnc", "127.0.0.1:10,share=ignore",
+		"-vnc", "127.0.0.1:10,share=ignore,lossy=on",
 		"-qmp", "unix:" + cfg.QMPSocket(vm.ID) + ",server=on,wait=off",
 		"-pidfile", cfg.PIDFile(vm.ID),
 		"-kernel", vm.KernelPath,
@@ -615,7 +615,7 @@ func TestBuildPlanLANAccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build plan: %v", err)
 	}
-	if got := argAfter(t, plan.Argv, "-vnc"); got != "192.168.1.51:10,share=ignore" {
+	if got := argAfter(t, plan.Argv, "-vnc"); got != "192.168.1.51:10,share=ignore,lossy=on" {
 		t.Fatalf("vnc bind = %q", got)
 	}
 	netdev := argAfter(t, plan.Argv, "-netdev")
@@ -643,7 +643,7 @@ func TestBuildPlanLANAccessDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build plan: %v", err)
 	}
-	if got := argAfter(t, plan.Argv, "-vnc"); got != "127.0.0.1:10,share=ignore" {
+	if got := argAfter(t, plan.Argv, "-vnc"); got != "127.0.0.1:10,share=ignore,lossy=on" {
 		t.Fatalf("vnc bind = %q", got)
 	}
 	if netdev := argAfter(t, plan.Argv, "-netdev"); netdev != "user,id=net0,hostfwd=tcp:127.0.0.1:2200-:22" {
@@ -670,7 +670,7 @@ func TestBuildPlanLANWithoutAddress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build plan: %v", err)
 	}
-	if got := argAfter(t, plan.Argv, "-vnc"); got != "127.0.0.1:10,share=ignore" {
+	if got := argAfter(t, plan.Argv, "-vnc"); got != "127.0.0.1:10,share=ignore,lossy=on" {
 		t.Fatalf("vnc bind = %q", got)
 	}
 	found := false

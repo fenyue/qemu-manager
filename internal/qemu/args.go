@@ -235,7 +235,9 @@ func BuildPlan(cfg config.Config, vm *store.VM) (LaunchPlan, error) {
 	// share=ignore accepts every client regardless of its shared flag. QEMU's
 	// default allow-exclusive lets TigerVNC (which asks for exclusive) evict a
 	// simultaneous noVNC browser, while force-shared refuses TigerVNC entirely.
-	argv = append(argv, "-vnc", fmt.Sprintf("%s:%d,share=ignore", bindHost, plan.VNCPort-5900))
+	// lossy=on enables adaptive Tight/JPEG updates; without it QEMU ignores the
+	// client's Quality level pseudo-encoding used by the noVNC quality slider.
+	argv = append(argv, "-vnc", fmt.Sprintf("%s:%d,share=ignore,lossy=on", bindHost, plan.VNCPort-5900))
 	if strings.HasPrefix(plan.QMPPath, "unix:") && len(plan.QMPPath)-len("unix:") > 103 {
 		return plan, qmerr.New("invalid_argument", 400, "QMP socket 路径超过 unix socket 上限").
 			WithDetail("path", plan.QMPPath)

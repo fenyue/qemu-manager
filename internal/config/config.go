@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the manager version reported by the CLI and /api/health.
-const Version = "0.2.3"
+const Version = "0.2.4"
 
 // Range is an inclusive TCP port range.
 type Range struct {
