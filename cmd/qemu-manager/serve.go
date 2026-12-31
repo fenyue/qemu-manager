@@ -110,6 +110,9 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 	// Background refresh: remote VMware state/disk usage and local disk sizes.
 	// It exits when ctx is cancelled (server shutdown).
 	go service.RunBackgroundRefresh(ctx)
+	// Warm the persisted UTM drift cache in the background so the first list
+	// poll does not wait for plutil. Exits when ctx is cancelled.
+	go service.WarmUTMDrift(ctx)
 	httpAPI := api.New(api.Options{
 		Backend:    service,
 		Token:      token,

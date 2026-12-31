@@ -83,7 +83,7 @@ func (s *Server) originMiddleware(next http.Handler) http.Handler {
 // when it originates on this machine.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.auth == nil || isAuthExempt(r.URL.Path) || s.isLoopbackRequest(r) {
+		if s.auth == nil || s.isAuthExempt(r.URL.Path) || s.isLoopbackRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -102,7 +102,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isWriteMethod(r.Method) || isAuthExempt(r.URL.Path) {
+		if !isWriteMethod(r.Method) || s.isAuthExempt(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -155,10 +155,15 @@ func isWriteMethod(method string) bool {
 	}
 }
 
-func isAuthExempt(path string) bool {
-	// The login page links style.css before a session exists; it contains no
-	// secrets, so serving it unauthenticated is intentional.
-	return path == "/login" || path == "/logout" || path == "/style.css"
+// isAuthExempt reports whether path may be served without a session. The login
+// page links the stylesheet before a session exists; it contains no secrets, so
+// serving it unauthenticated is intentional. Only the current versioned
+// style.css is exempt under /v/; the JS modules always require a session.
+func (s *Server) isAuthExempt(path string) bool {
+	if path == "/login" || path == "/logout" || path == "/style.css" {
+		return true
+	}
+	return s.assetVersion != "" && path == "/v/"+s.assetVersion+"/style.css"
 }
 
 func tokenMatches(got, want string) bool {

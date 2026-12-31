@@ -14,9 +14,10 @@ import (
 
 // loginView is the data passed to the embedded login page.
 type loginView struct {
-	Next     string
-	Username string
-	Error    string
+	Next      string
+	Username  string
+	Error     string
+	StyleHref string
 }
 
 // handleLoginGet renders the login form. It never calls the API, which keeps
@@ -113,7 +114,7 @@ func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, next, errMs
 	if username == "" {
 		username = auth.DefaultUsername
 	}
-	if err := tmpl.Execute(&buf, loginView{Next: next, Username: username, Error: errMsg}); err != nil {
+	if err := tmpl.Execute(&buf, loginView{Next: next, Username: username, Error: errMsg, StyleHref: s.assetURL("style.css")}); err != nil {
 		s.logger.Error("render login page", "err", err)
 		http.Error(w, "登录页不可用", http.StatusInternalServerError)
 		return

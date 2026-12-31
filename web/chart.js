@@ -4,7 +4,8 @@
 // storage APIs (local/session storage, IndexedDB) or any network sync here.
 //
 // Data model (per VM):
-//   buffers[vmId] = [{at, cpu, read, write}, ...], appended once per ~2 s poll.
+//   buffers[vmId] = [{at, cpu, read, write, unknown, sampledAt}, ...], appended
+//   once per ~2 s poll (duplicates of the same sample are dropped before push).
 //   at is the backend sampled_at timestamp in ms; when it cannot be parsed the
 //   append time is used so the point still has a place on the time axis.
 //   null means "unknown in this sample" and is drawn as a line gap, never as
@@ -38,8 +39,8 @@ const TIME_AXIS_H = 18;
 
 const buffers = new Map();
 
-// Only the chart card of the currently selected VM is mounted at a time; it
-// is rebuilt by app.js's overview render on every poll.
+// Only the chart card of the currently selected VM is mounted at a time; app.js
+// keeps it alive across polls and only rebuilds it when its structure changes.
 let active = null; // { host, canvas, ctx, vmId, observer }
 let listenersBound = false;
 
@@ -54,9 +55,9 @@ function bindGlobalListeners() {
   });
 }
 
-// Mount a canvas into `host` and bind it to one VM's buffer. Called again on
-// every overview rebuild; drawing is a full repaint from the buffer, so the
-// visible history survives the rebuild.
+// Mount a canvas into `host` and bind it to one VM's buffer. Called on the
+// first overview render and again only when the chart card is rebuilt; drawing
+// is a full repaint from the buffer, so the visible history survives a rebuild.
 //
 // Why observe the host itself: it can go from 0px (detail pane hidden, split
 // view resize, automated viewport) back to a real size without a window resize
@@ -84,6 +85,13 @@ export function initChart(host, vmId = null) {
 // and read/write are bytes per second. Passing null records an explicit
 // unknown sample: the line must break instead of bridging across the gap.
 // The public signature stays pushSample(vmId, stats).
+// Same-sample dedup: app.js may feed one poll's stats more than once (chart
+// mount plus a clipboard-triggered re-render), or keep passing null while the
+// VM stays without stats. Repeating the same sampled_at must neither append a
+// duplicate point nor redraw. A repeated null adds no point but advances the
+// trailing unknown marker to "now" and redraws, so once the VM stops the
+// rolling 5-minute window slides the old running data out and the chart shows
+// the empty state.
 export function pushSample(vmId, stats) {
   if (!vmId) return;
   let buffer = buffers.get(vmId);
@@ -91,14 +99,37 @@ export function pushSample(vmId, stats) {
     buffer = [];
     buffers.set(vmId, buffer);
   }
+  const last = buffer.length ? buffer[buffer.length - 1] : null;
+  const unknownSample = stats === null || stats === undefined;
+  const rawAt =
+    !unknownSample && typeof stats === "object" ? stats.sampled_at : undefined;
+  if (unknownSample) {
+    if (last && last.unknown) {
+      // Keep the trailing gap marker pinned to the current time without
+      // appending a point; this lets the rolling window age out pre-stop
+      // samples instead of freezing the chart on the last running data.
+      last.at = Date.now();
+      draw();
+      return;
+    }
+  } else if (
+    last &&
+    !last.unknown &&
+    rawAt !== undefined &&
+    rawAt !== null &&
+    last.sampledAt === rawAt
+  ) {
+    return;
+  }
   const sample = stats && typeof stats === "object" ? stats : {};
-  const rawAt = sample.sampled_at;
   const parsedAt = typeof rawAt === "number" ? rawAt : Date.parse(rawAt ?? "");
   buffer.push({
     at: Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : Date.now(),
     cpu: Number.isFinite(sample.cpu) ? sample.cpu : null,
     read: Number.isFinite(sample.read) ? sample.read : null,
     write: Number.isFinite(sample.write) ? sample.write : null,
+    unknown: unknownSample,
+    sampledAt: rawAt ?? null,
   });
   // Cap reached: drop the oldest points. Deliberate loss of history beyond
   // ~11 h so an idle long-lived tab cannot grow without bound.

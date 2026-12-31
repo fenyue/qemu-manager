@@ -55,6 +55,20 @@ const UI = {
             UI.customSettings.mandatory = {};
         }
 
+        // Start fetching the version early so it overlaps with locale setup
+        const packagePromise = fetch('./package.json')
+            .then((response) => {
+                if (!response.ok) {
+                    throw Error("" + response.status + " " + response.statusText);
+                }
+
+                return response.json();
+            })
+            .catch((err) => {
+                Log.Error("Couldn't fetch package.json: " + err);
+                return null;
+            });
+
         // Set up translations
         try {
             await l10n.setup(LINGUAS, "app/locale/");
@@ -84,17 +98,11 @@ const UI = {
             UI.showStatus(_("Running without HTTPS is not recommended, crashes or other issues are likely."), 'error');
         }
 
-        // Try to fetch version number
-        try {
-            let response = await fetch('./package.json');
-            if (!response.ok) {
-                throw Error("" + response.status + " " + response.statusText);
-            }
-
-            let packageInfo = await response.json();
+        // Fetch version number started above
+        const packageInfo = await packagePromise;
+        if (packageInfo) {
             Array.from(document.getElementsByClassName('noVNC_version')).forEach(el => el.innerText = packageInfo.version);
-        } catch (err) {
-            Log.Error("Couldn't fetch package.json: " + err);
+        } else {
             Array.from(document.getElementsByClassName('noVNC_version_wrapper'))
                 .concat(Array.from(document.getElementsByClassName('noVNC_version_separator')))
                 .forEach(el => el.style.display = 'none');

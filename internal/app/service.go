@@ -69,8 +69,14 @@ type Service struct {
 	probeBindable func(vm *store.VM, port int) error
 	portHolder    func(port int) string
 
-	driftMu    sync.Mutex
-	driftCache map[string]driftVerdict
+	// driftMu guards driftCache and driftInflight only; parseBundle never runs
+	// under it (it shells out to plutil and can take seconds). Disk
+	// serialization/fsync runs under driftSaveMu, never while holding driftMu;
+	// lock order is always driftSaveMu -> driftMu, never reverse.
+	driftMu       sync.Mutex
+	driftCache    map[string]driftVerdict
+	driftInflight map[string]chan struct{}
+	driftSaveMu   sync.Mutex
 
 	// refreshInterval drives RunBackgroundRefresh (default 30 s; tests shorten
 	// it). refreshThrottle bounds RefreshRemote repeat calls (default 5 s; tests
@@ -90,11 +96,18 @@ const (
 )
 
 // driftVerdict memoises the expensive "did config.plist change" check for one
-// (mtime,size) pair, so the 2 s list poll does not spawn plutil repeatedly.
+// (mtime,size,baseSHA) triple, so the 2 s list poll does not spawn plutil
+// repeatedly. baseSHA is the stored UTMConfigSHA256 the verdict was computed
+// against: a reset/re-import that changes it must not reuse the old verdict.
+// ok is false when the parse failed; failures are cached under the same key so
+// callers consistently get (false, false) = "unknown" instead of mistaking a
+// failed parse for "unchanged".
 type driftVerdict struct {
 	mtime   time.Time
 	size    int64
 	changed bool
+	ok      bool
+	baseSHA string
 }
 
 // New builds a service bound to cfg, the persistent store and a lifecycle
@@ -114,12 +127,15 @@ func New(cfg config.Config, st *store.Store, mgr qemu.Controller, log *slog.Logg
 		started:         time.Now(),
 		now:             time.Now,
 		driftCache:      make(map[string]driftVerdict),
+		driftInflight:   make(map[string]chan struct{}),
 		refreshInterval: defaultRefreshInterval,
 		refreshThrottle: defaultRefreshThrottle,
 	}
 	// 启动时读取并校验 settings.json：旧版/损坏文件在此记录告警并回退默认配置。
 	// 网段扫描配置已从设置页移除，不再向 qemu.Manager 推送扫描配置。
 	s.settings.Load()
+	// 加载持久化的 UTM 漂移缓存：文件损坏/版本不符只告警一次，不阻止启动。
+	s.loadDriftCache()
 	s.probeBindable = func(vm *store.VM, port int) error {
 		return qemu.ProbeBindable(cfg, vm, port)
 	}
@@ -150,6 +166,9 @@ func (s *Service) List(ctx context.Context) ([]VMView, error) {
 		return nil, qmerr.Wrap("internal", 500, "请求已取消", err)
 	}
 	vms := s.store.List()
+	// Pre-parse UTM configs concurrently before the sequential view pass, so
+	// each view reads a warm cache entry instead of spawning plutil inline.
+	s.warmUTMDriftVMs(ctx, vms)
 	views := make([]VMView, 0, len(vms))
 	for _, vm := range vms {
 		views = append(views, s.view(vm, s.mgr.Runtime(vm.ID)))
@@ -453,6 +472,7 @@ func (s *Service) Delete(ctx context.Context, id string, deleteDisks bool) error
 		if _, err := s.store.Delete(id); err != nil {
 			return err
 		}
+		s.clearDriftCache(id)
 		s.log.Info("remote vm record deleted", "vm", id, "host", vm.Remote.Host)
 		return nil
 	}
@@ -471,6 +491,7 @@ func (s *Service) Delete(ctx context.Context, id string, deleteDisks bool) error
 	if _, err := s.store.Delete(id); err != nil {
 		return err
 	}
+	s.clearDriftCache(id)
 	s.log.Info("vm deleted", "vm", id, "delete_disks", deleteDisks, "disk_dir", diskDir)
 	return nil
 }
@@ -763,47 +784,91 @@ func displayView(d store.Display, bindHost string, vncPortAuto bool) DisplayView
 	}
 }
 
+// driftCacheHit reports whether a cached verdict still describes the current
+// config.plist stat and imported config hash. baseSHA is part of the key so a
+// reset/re-import (new UTMConfigSHA256) never reuses a stale verdict.
+func driftCacheHit(cached driftVerdict, mtime time.Time, size int64, baseSHA string) bool {
+	return cached.size == size && cached.mtime.Equal(mtime) && cached.baseSHA == baseSHA
+}
+
 // utmConfigDrifted compares the bundle's current plutil-normalised hash with the
 // hash persisted at import. The raw config.plist hash is not comparable: the
-// normalizer hashes plutil's JSON output. Results are cached by file mtime/size.
+// normalizer hashes plutil's JSON output. Results are cached by file
+// mtime/size/baseSHA (persisted under StateDir) and concurrent checks for the
+// same VM share one parseBundle call.
 func (s *Service) utmConfigDrifted(vm *store.VM) (bool, bool) {
 	configPath := filepath.Join(vm.UTMPath, "config.plist")
 	st, err := os.Stat(configPath)
 	if err != nil || !st.Mode().IsRegular() {
 		return false, false
 	}
-	s.driftMu.Lock()
-	cached, ok := s.driftCache[vm.ID]
-	s.driftMu.Unlock()
-	if ok && cached.size == st.Size() && cached.mtime.Equal(st.ModTime()) {
-		return cached.changed, true
-	}
+	mtime := st.ModTime()
+	size := st.Size()
+	for {
+		s.driftMu.Lock()
+		if cached, ok := s.driftCache[vm.ID]; ok && driftCacheHit(cached, mtime, size, vm.UTMConfigSHA256) {
+			s.driftMu.Unlock()
+			return cached.changed, cached.ok
+		}
+		if ch, ok := s.driftInflight[vm.ID]; ok {
+			s.driftMu.Unlock()
+			// The leader always stores a verdict before closing ch; re-check
+			// the cache first and only parse ourselves if it is still missing.
+			<-ch
+			continue
+		}
+		if s.driftInflight == nil {
+			s.driftInflight = make(map[string]chan struct{})
+		}
+		ch := make(chan struct{})
+		s.driftInflight[vm.ID] = ch
+		s.driftMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	bundle, err := s.parseBundle(ctx, vm.UTMPath)
-	if err != nil {
-		s.storeDrift(vm.ID, st, false)
-		return false, false
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		bundle, parseErr := s.parseBundle(ctx, vm.UTMPath)
+		cancel()
+		var changed, ok bool
+		if parseErr != nil {
+			// Log the failure once per stat/base key: the verdict is cached as
+			// ok=false, so without this line a broken plutil/TCC setup would
+			// silently disable drift warnings forever.
+			s.log.Warn("utm drift check failed", "vm", vm.ID, "path", vm.UTMPath, "error", parseErr)
+			// Cache the failure as ok=false under the same stat/base key so
+			// repeated polls and concurrent waiters agree on (false, false)
+			// instead of respawning plutil every 2 s or reporting "unchanged".
+			s.storeDrift(vm.ID, mtime, size, false, vm.UTMConfigSHA256, false)
+			changed, ok = false, false
+		} else {
+			changed = bundle.ConfigSHA256 != vm.UTMConfigSHA256
+			s.storeDrift(vm.ID, mtime, size, changed, vm.UTMConfigSHA256, true)
+			ok = true
+		}
+
+		s.driftMu.Lock()
+		if s.driftInflight[vm.ID] == ch {
+			delete(s.driftInflight, vm.ID)
+		}
+		close(ch)
+		s.driftMu.Unlock()
+		return changed, ok
 	}
-	changed := bundle.ConfigSHA256 != vm.UTMConfigSHA256
-	s.storeDrift(vm.ID, st, changed)
-	return changed, true
 }
 
-func (s *Service) storeDrift(id string, st os.FileInfo, changed bool) {
+func (s *Service) storeDrift(id string, mtime time.Time, size int64, changed bool, baseSHA string, ok bool) {
 	s.driftMu.Lock()
 	if s.driftCache == nil {
 		s.driftCache = make(map[string]driftVerdict)
 	}
-	s.driftCache[id] = driftVerdict{mtime: st.ModTime(), size: st.Size(), changed: changed}
+	s.driftCache[id] = driftVerdict{mtime: mtime, size: size, changed: changed, ok: ok, baseSHA: baseSHA}
 	s.driftMu.Unlock()
+	s.persistDriftCache()
 }
 
 func (s *Service) clearDriftCache(id string) {
 	s.driftMu.Lock()
 	delete(s.driftCache, id)
 	s.driftMu.Unlock()
+	s.persistDriftCache()
 }
 
 func (s *Service) reservedPort(port int) bool {

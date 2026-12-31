@@ -118,6 +118,11 @@ type Server struct {
 	novnc      http.Handler
 	handler    http.Handler
 
+	// assetVersion is the content hash shared by the embedded static bundle;
+	// assets holds the per-file precomputed ETag, gzip payload and Content-Type.
+	assetVersion string
+	assets       map[string]assetEntry
+
 	// vncMu guards vncConns, the local endpoints (address and source port) this
 	// server used for its browser console TCP connections to QEMU, keyed by VM.
 	// Updated by the WebSocket handler only; read by the list handler.
@@ -149,6 +154,7 @@ func New(opts Options) *Server {
 		logger:     opts.Logger,
 		vncConns:   make(map[string]map[vncEndpoint]vncPortState),
 	}
+	s.assetVersion, s.assets = buildStaticAssets()
 	// The embedded noVNC tree is compiled into the binary; fs.Sub cannot fail
 	// for a directory that go:embed just produced.
 	novncFS, err := fs.Sub(web.FS, "novnc")
@@ -223,11 +229,12 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ws/vnc/{id}", s.handleVNCWebSocket)
 
 	mux.HandleFunc("GET /{$}", s.handleIndex)
-	mux.HandleFunc("GET /app.js", s.handleStatic("app.js", "text/javascript; charset=utf-8"))
-	mux.HandleFunc("GET /chart.js", s.handleStatic("chart.js", "text/javascript; charset=utf-8"))
-	mux.HandleFunc("GET /api.js", s.handleStatic("api.js", "text/javascript; charset=utf-8"))
-	mux.HandleFunc("GET /ui.js", s.handleStatic("ui.js", "text/javascript; charset=utf-8"))
-	mux.HandleFunc("GET /style.css", s.handleStatic("style.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("GET /v/{ver}/{file}", s.handleVersionedAsset)
+	mux.HandleFunc("GET /app.js", s.handleStatic("app.js"))
+	mux.HandleFunc("GET /chart.js", s.handleStatic("chart.js"))
+	mux.HandleFunc("GET /api.js", s.handleStatic("api.js"))
+	mux.HandleFunc("GET /ui.js", s.handleStatic("ui.js"))
+	mux.HandleFunc("GET /style.css", s.handleStatic("style.css"))
 }
 
 // vncConnectionTTL is how long the endpoint of a closed browser console stays

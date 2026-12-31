@@ -745,7 +745,7 @@ function totalDiskUsedBytes(vm) {
 // channel_down / user_net / arp / probing / unknown）。unknown 在运行中只表示
 // 「还没读到」，不能说成没有 IP；user_net 表示地址来自 QEMU 用户网络侧探测；
 // arp 表示地址由宿主机 ARP 表按 MAC 解析（客户机没跑 qemu-guest-agent）；
-// ok 且有列表时由 renderNetworkCard 画成等宽 IP 值，这里返回空串。
+// ok 且有列表时由网络与访问卡的客户机 IP 行画成等宽值，这里返回空串。
 function guestIpLine(vm) {
   const network = vm.network;
   if (!network) return "";
@@ -783,23 +783,17 @@ function guestIpLine(vm) {
 }
 
 // 额外网卡列表：主网卡未配置时也要渲染，避免只配置了额外网卡的虚拟机
-// 在详情页看不到网卡信息。
-function appendExtraNetworks(card, vm) {
-  const extras = vm.extra_networks ?? [];
+// 在详情页看不到网卡信息。extras 由 networkCardData 预先归一化（含展示
+// 文本），网络卡签名直接覆盖它。
+function appendExtraNetworks(card, extras) {
   if (!extras.length) return;
   const wrap = el("div", "extra-nets");
   wrap.appendChild(el("div", "extra-nets-title", `额外网卡（${extras.length} 块）`));
   extras.forEach((extra, index) => {
-    const modeText =
-      extra.mode === "bridged"
-        ? `桥接 (${extra.bridge || "en0"})`
-        : extra.mode === "user"
-          ? "user (NAT)"
-          : extra.mode || "—";
     const row = el("div", "extra-net-row");
     row.appendChild(el("span", "extra-net-index", `网卡 ${index + 2}`));
-    row.appendChild(el("span", "extra-net-mode val-net", modeText));
-    row.appendChild(el("span", "extra-net-mac mono", extra.mac || "—"));
+    row.appendChild(el("span", "extra-net-mode val-net", extra.modeText));
+    row.appendChild(el("span", "extra-net-mac mono", extra.mac));
     wrap.appendChild(row);
   });
   card.appendChild(wrap);
@@ -808,16 +802,34 @@ function appendExtraNetworks(card, vm) {
 // 网络与访问卡：模式、IP、MAC、转发、局域网访问、连接地址与端口编辑收进
 // 同一张卡（第二排占一半）。user 模式的 NAT 说明压到卡底，端口改动未生效
 // 时在连接行下方显示红字，启动/重启成功后消失。
-function renderNetworkCard(vm) {
-  const card = el("div", "card card-network conn-card");
-  card.dataset.vmId = vm.id;
-  card.appendChild(el("div", "card-label", "网络与访问"));
-  const net = vm.network;
+//
+// 先归一化展示数据再算签名（稳定字段顺序的 JSON 字符串）；renderOverview
+// 同一台 VM 轮询时签名不变就不重建节点，用户在编辑/保存时整张卡跳过
+// （connectionCardBusy）。签名覆盖卡片展示的全部文本、显隐与连接输入值。
+function networkCardData(vm) {
+  const net = vm.network ?? null;
+  const extras = (vm.extra_networks ?? []).map((extra) => {
+    const modeText =
+      extra.mode === "bridged"
+        ? `桥接 (${extra.bridge || "en0"})`
+        : extra.mode === "user"
+          ? "user (NAT)"
+          : extra.mode || "—";
+    return { modeText, mac: extra.mac || "—" };
+  });
+  const data = {
+    configured: Boolean(net),
+    rows: [],
+    extras,
+    connections: [],
+    portHint: "",
+    pendingWarning: "",
+    notes: [],
+    localAccess: state.localAccess,
+  };
   if (!net) {
-    kvRows(card, [{ label: "模式", value: "未配置" }]);
-    appendExtraNetworks(card, vm);
-    appendOverview(card);
-    return;
+    data.rows = [{ label: "模式", value: "未配置" }];
+    return { data, sig: JSON.stringify(data) };
   }
   const bridged = net.mode === "bridged";
   const ssh = (net.hostfwd ?? []).find((fwd) => fwd.guest_port === 22);
@@ -834,7 +846,7 @@ function renderNetworkCard(vm) {
     : ssh
       ? `${sshHost}:${ssh.host_port} → 22`
       : "未启用";
-  kvRows(card, [
+  data.rows = [
     {
       label: "模式",
       cls: "val-net",
@@ -859,63 +871,79 @@ function renderNetworkCard(vm) {
       value: lanAllowed ? `已允许${vm.lan_ip ? ` · 本机 ${vm.lan_ip}` : ""}` : "仅回环",
       cls: "val-net",
     },
-  ]);
-  appendExtraNetworks(card, vm);
-  const sshAddr = bridged ? (ips.length ? `${ips[0]}:22` : "") : ssh?.host_port ? `${sshHost}:${ssh.host_port}` : "";
-  card.appendChild(
-    connectionRow(
-      vm,
-      "ssh",
-      "SSH",
-      sshAddr,
-      bridged ? "等待客户机上报 IP" : "未启用；输入端口可启用",
-    ),
-  );
+  ];
+  const sshAddr = bridged
+    ? ips.length
+      ? `${ips[0]}:22`
+      : ""
+    : ssh?.host_port
+      ? `${sshHost}:${ssh.host_port}`
+      : "";
   const vncHost = vm.display?.bind_host || "127.0.0.1";
   const vncAddr = vm.display?.vnc_port ? `${vncHost}:${vm.display.vnc_port}` : "";
-  card.appendChild(connectionRow(vm, "vnc", "VNC", vncAddr, "未分配"));
-  card.appendChild(
-    el("div", "card-detail", "改端口：只改冒号后的数字；端口分配后固定不变，只有手动修改才会变，重启虚拟机后生效。"),
-  );
+  data.connections = [
+    {
+      kind: "ssh",
+      label: "SSH",
+      value: sshAddr,
+      placeholder: bridged ? "等待客户机上报 IP" : "未启用；输入端口可启用",
+    },
+    { kind: "vnc", label: "VNC", value: vncAddr, placeholder: "未分配" },
+  ];
+  data.portHint =
+    "改端口：只改冒号后的数字；端口分配后固定不变，只有手动修改才会变，重启虚拟机后生效。";
   const pending = state.portRestart.get(vm.id);
   if (pending?.size) {
     const names = [];
     if (pending.has("ssh")) names.push("SSH");
     if (pending.has("vnc")) names.push("VNC");
-    card.appendChild(
-      el("div", "conn-warn", `${names.join("、")} 端口已改，重启虚拟机后生效`),
-    );
+    data.pendingWarning = `${names.join("、")} 端口已改，重启虚拟机后生效`;
   }
   if (net.ip_state === "user_net") {
-    card.appendChild(
-      el("div", "card-detail", "IP 由 QEMU 用户网络探测得到，不是客户机代理上报的"),
-    );
+    data.notes.push("IP 由 QEMU 用户网络探测得到，不是客户机代理上报的");
   }
   if (net.ip_state === "arp") {
-    card.appendChild(
-      el("div", "card-detail", "IP 由宿主机 ARP 表按 MAC 地址解析得到（客户机未上报代理信息）"),
-    );
+    data.notes.push("IP 由宿主机 ARP 表按 MAC 地址解析得到（客户机未上报代理信息）");
   }
   if (net.mode === "user") {
-    card.appendChild(
-      el(
-        "div",
-        "card-detail",
-        "网络模式：QEMU 内网（NAT），局域网无法直连客户机，请使用连接地址中的转发端口",
-      ),
+    data.notes.push(
+      "网络模式：QEMU 内网（NAT），局域网无法直连客户机，请使用连接地址中的转发端口",
     );
   }
   if (bridged) {
-    card.appendChild(
-      el(
-        "div",
-        "card-detail",
-        "网络模式：桥接，客户机从局域网 DHCP 获取自己的 IP，SSH 等客户机内服务直接连该 IP；" +
-          "VNC 仍由宿主机端口提供（网页控制台照常使用）；需要 socket_vmnet bridged 服务",
-      ),
+    data.notes.push(
+      "网络模式：桥接，客户机从局域网 DHCP 获取自己的 IP，SSH 等客户机内服务直接连该 IP；" +
+        "VNC 仍由宿主机端口提供（网页控制台照常使用）；需要 socket_vmnet bridged 服务",
     );
   }
-  appendOverview(card);
+  return { data, sig: JSON.stringify(data) };
+}
+
+function buildNetworkCard(vm, data) {
+  const card = el("div", "card card-network conn-card");
+  card.dataset.vmId = vm.id;
+  card.appendChild(el("div", "card-label", "网络与访问"));
+  kvRows(card, data.rows);
+  appendExtraNetworks(card, data.extras);
+  if (data.configured) {
+    for (const conn of data.connections) {
+      card.appendChild(
+        connectionRow(vm, conn.kind, conn.label, conn.value, conn.placeholder),
+      );
+    }
+    card.appendChild(el("div", "card-detail", data.portHint));
+    if (data.pendingWarning) {
+      card.appendChild(el("div", "conn-warn", data.pendingWarning));
+    }
+    for (const note of data.notes) card.appendChild(el("div", "card-detail", note));
+  }
+  return card;
+}
+
+// 端口编辑放弃/保存完成后作废网络卡签名，让随后的刷新一定重建这张卡，
+// 清掉旧卡片上的校验/保存失败提示，并与服务器返回值重新对齐。
+function invalidateNetworkCard() {
+  if (detailCards.network) detailCards.network.sig = null;
 }
 
 async function copyToClipboard(text, button) {
@@ -1012,10 +1040,11 @@ async function saveConnectionPort(vm, kind, input, errorEl, button) {
       kinds.add(kind);
     }
     markConnectionSaved(input);
-    // 先把“保存中”与焦点清掉，让本次刷新真正重建卡片；否则保活逻辑会留着
-    // 旧卡片，红字提示要等到下一次刷新才出现。
+    // 先把“保存中”与焦点清掉并作废签名，让本次刷新真正重建卡片；否则保活/
+    // 增量逻辑会留着旧卡片，红字提示要等到下一次刷新才出现。
     delete input.closest(".conn-card").dataset.saving;
     input.blur();
+    invalidateNetworkCard();
     toast("端口已保存，重启虚拟机后生效", "success");
     await refreshVMs(true);
   } catch (err) {
@@ -1047,9 +1076,14 @@ function connectionRow(vm, kind, label, value, placeholder) {
   input.spellcheck = false;
   // 记住初始值：内容改过或光标在框里时，2 秒轮询刷新不重建这张卡片，
   // 否则输入框会被换掉、焦点丢失。
+  const error = el("div", "conn-error");
+  error.hidden = true;
   input.dataset.initial = input.value;
   input.addEventListener("input", () => {
     input.dataset.dirty = input.value === input.dataset.initial ? "" : "1";
+    // 重新输入即收起上一次校验/保存失败提示，避免旧提示与新值不一致。
+    error.hidden = true;
+    error.textContent = "";
   });
   input.title = `主机保持不变，只改冒号后的端口（${start}-${end}）；端口固定不变，改完重启虚拟机生效`;
   row.appendChild(input);
@@ -1057,8 +1091,6 @@ function connectionRow(vm, kind, label, value, placeholder) {
   save.type = "button";
   save.className = "subtle";
   save.textContent = "保存";
-  const error = el("div", "conn-error");
-  error.hidden = true;
   save.addEventListener("click", () => saveConnectionPort(vm, kind, input, error, save));
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -1070,6 +1102,9 @@ function connectionRow(vm, kind, label, value, placeholder) {
       input.value = input.dataset.initial;
       delete input.dataset.dirty;
       input.blur();
+      error.hidden = true;
+      error.textContent = "";
+      invalidateNetworkCard();
       refreshVMs(true);
     }
   });
@@ -1099,84 +1134,134 @@ function connectionCardBusy(card) {
   );
 }
 
-// overviewKeep is the combined network card being edited during a renderOverview
-// pass. It must never leave the document: removing a focused element hands
-// focus to <body> and re-inserting it does not bring focus back.
-let overviewKeep = null;
-// 保活的网络卡排在最后；overviewTail 之后的卡目前不存在，保留该分组逻辑以
-// 防以后再加排在它后面的卡片时打乱阅读顺序。
-let overviewTail = false;
-// 常规重绘先把所有卡片建在 DocumentFragment 里，最后一次性换进页面。
-// 否则中途清空会让滚动容器的内容瞬间变矮，浏览器把 scrollTop 夹到新上限，
-// 用户正往下翻时就会被拉回顶部。批次里图表的初始化要等换入后再做，避免
-// 在半空的页面上强制布局。
-let overviewBatch = null;
-let overviewAfterMount = null;
-// 上一次概览渲染的虚拟机；只有同一台虚拟机轮询时才恢复滚动位置，切换选择
-// 应该回到顶部。
-let overviewVMId = null;
+// 详情页卡片缓存：同一台 VM 的 2 秒轮询按卡片签名增量更新。每张卡保存节点
+// 与上次渲染的数据签名（稳定字段顺序的 JSON 字符串）；签名不变就完全不触碰
+// DOM，图表卡额外保存 host/legend。切换 VM 或本机/远程布局形态变化时全量重建。
+const detailCards = {
+  vmId: null,
+  chart: null,
+  notes: null,
+  hardware: null,
+  network: null,
+  remote: null,
+};
 
-// appendOverview adds a card to the overview; while staging a batch the card
-// goes into the fragment and the page is not touched yet. During a kept-conn
-// render, cards before the kept card go in front and the tail group after it.
-function appendOverview(node) {
-  if (overviewBatch) {
-    overviewBatch.appendChild(node);
+// 全量构建：先把所有卡片建进 DocumentFragment，最后一次性换入页面，避免
+// 中途清空让滚动容器瞬间变矮、浏览器把 scrollTop 夹回顶部。图表的 canvas
+// 初始化留给调用方在换入文档之后执行（需要量到真实宽高）。
+function buildOverviewCards(vm) {
+  const fragment = document.createDocumentFragment();
+  const next = {
+    vmId: vm.id,
+    chart: null,
+    notes: null,
+    hardware: null,
+    network: null,
+    remote: null,
+  };
+  if (vm.remote) {
+    // 远程 VMware 虚拟机：资源占用/硬件/网络都是本机 QEMU 语义，只给信息卡。
+    const data = remoteCardData(vm);
+    next.remote = { node: buildRemoteCard(data), sig: data.sig };
+    fragment.appendChild(next.remote.node);
+  } else {
+    // 第一排：资源 2/3 + 备注 1/3；第二排：硬件 1/2 + 网络（含连接地址）1/2。
+    const chartSig = chartCardSig(vm);
+    const notes = notesCardData(vm);
+    const hardware = hardwareCardData(vm);
+    const network = networkCardData(vm);
+    next.chart = { ...buildChartCard(vm), sig: chartSig };
+    next.notes = { node: buildNotesCard(notes.notes), sig: notes.sig };
+    next.hardware = { node: buildHardwareCard(hardware), sig: hardware.sig };
+    next.network = { node: buildNetworkCard(vm, network.data), sig: network.sig };
+    fragment.append(
+      next.chart.node,
+      next.notes.node,
+      next.hardware.node,
+      next.network.node,
+    );
+  }
+  return { fragment, next };
+}
+
+function rebuildOverview(vm) {
+  const { fragment, next } = buildOverviewCards(vm);
+  refs.overview.replaceChildren(fragment);
+  detailCards.vmId = next.vmId;
+  detailCards.chart = next.chart;
+  detailCards.notes = next.notes;
+  detailCards.hardware = next.hardware;
+  detailCards.network = next.network;
+  detailCards.remote = next.remote;
+  // 图表必须在卡片真正进入文档后初始化：canvas 需要量到真实宽高。
+  if (next.chart) mountChartCard(next.chart, vm);
+}
+
+// 同一台本机 VM 的轮询：逐卡比较签名，只替换变化的那张卡片。
+function updateLocalOverview(vm) {
+  const chartSig = chartCardSig(vm);
+  const chart = detailCards.chart;
+  if (chart.sig === chartSig) {
+    // 结构没变：保留节点与 canvas，只喂本轮样本（同一样本重复推送由
+    // pushSample 内部去重）并刷新图例数值。
+    pushSample(vm.id, chartSample(vm));
+    updateChartLegend(chart.legend, vm.id);
+  } else {
+    const next = { ...buildChartCard(vm), sig: chartSig };
+    chart.node.replaceWith(next.node);
+    detailCards.chart = next;
+    mountChartCard(next, vm);
+  }
+  const notes = notesCardData(vm);
+  if (detailCards.notes.sig !== notes.sig) {
+    const node = buildNotesCard(notes.notes);
+    detailCards.notes.node.replaceWith(node);
+    detailCards.notes = { node, sig: notes.sig };
+  }
+  const hardware = hardwareCardData(vm);
+  if (detailCards.hardware.sig !== hardware.sig) {
+    const node = buildHardwareCard(hardware);
+    detailCards.hardware.node.replaceWith(node);
+    detailCards.hardware = { node, sig: hardware.sig };
+  }
+  const network = detailCards.network;
+  if (connectionCardBusy(network.node)) {
+    // 用户正在编辑或保存端口：整张网络卡本轮跳过，保留焦点与未保存输入。
     return;
   }
-  if (overviewKeep && overviewKeep.isConnected && !overviewTail) {
-    refs.overview.insertBefore(node, overviewKeep);
-  } else {
-    refs.overview.appendChild(node);
+  const networkData = networkCardData(vm);
+  if (network.sig !== networkData.sig) {
+    const node = buildNetworkCard(vm, networkData.data);
+    network.node.replaceWith(node);
+    detailCards.network = { node, sig: networkData.sig };
   }
+}
+
+function updateRemoteOverview(vm) {
+  const data = remoteCardData(vm);
+  if (detailCards.remote.sig === data.sig) return;
+  const node = buildRemoteCard(data);
+  detailCards.remote.node.replaceWith(node);
+  detailCards.remote = { node, sig: data.sig };
 }
 
 function renderOverview(vm) {
   const pane = refs.pane;
-  const sameVM = overviewVMId === vm.id;
+  const sameVM = detailCards.vmId === vm.id;
   const prevTop = sameVM && pane ? pane.scrollTop : 0;
-  const editingConn = refs.overview.querySelector(".conn-card");
-  const keepConn = editingConn?.dataset.vmId === vm.id && connectionCardBusy(editingConn);
-  overviewKeep = keepConn ? editingConn : null;
-  overviewTail = false;
-  overviewAfterMount = null;
-  if (keepConn) {
-    for (const node of Array.from(refs.overview.children)) {
-      if (node !== editingConn) node.remove();
-    }
+  const remoteMode = Boolean(vm.remote);
+  // 同一台 VM 且卡片布局一致才走增量；切换 VM、或本机/远程形态变化时全量重建。
+  const sameLayout = remoteMode
+    ? detailCards.remote !== null
+    : detailCards.chart !== null &&
+      detailCards.notes !== null &&
+      detailCards.hardware !== null &&
+      detailCards.network !== null;
+  if (sameVM && sameLayout) {
+    if (remoteMode) updateRemoteOverview(vm);
+    else updateLocalOverview(vm);
   } else {
-    overviewBatch = document.createDocumentFragment();
-  }
-  try {
-    if (vm.remote) {
-      // 远程 VMware 虚拟机：资源占用/硬件/网络都是本机 QEMU 语义，只给信息卡。
-      renderRemoteInfoCard(vm);
-    } else {
-      // 第一排：资源 2/3 + 备注 1/3；第二排：硬件 1/2 + 网络（含连接地址）1/2。
-      renderChartCard(vm);
-      renderNotesCard(vm);
-      renderHardwareCard(vm);
-      // 编辑端口期间整张网络卡保活，不能重建。
-      if (!keepConn) renderNetworkCard(vm);
-    }
-    overviewTail = true;
-  } finally {
-    // 任何一张卡渲染抛错也要把批次状态收干净，否则后续重绘会一直往一个
-    // 已经换入页面的 fragment 里追加（页面就不再更新）。
-    if (overviewBatch) {
-      const fragment = overviewBatch;
-      overviewBatch = null;
-      refs.overview.replaceChildren(fragment);
-    }
-    overviewKeep = null;
-    overviewTail = false;
-  }
-  overviewVMId = vm.id;
-  // 图表必须在卡片真正进入文档后初始化：canvas 需要量到真实宽高。
-  if (overviewAfterMount) {
-    const mount = overviewAfterMount;
-    overviewAfterMount = null;
-    mount();
+    rebuildOverview(vm);
   }
   // 同一台虚拟机轮询时回到原位置；切换选择则明确回到顶部，不依赖浏览器
   // 在内容重建时的滚动锚定。
@@ -1184,12 +1269,10 @@ function renderOverview(vm) {
 }
 
 // 远程虚拟机信息卡：vmx 路径等宽展示（悬停看全文），VNC 状态说明控制台
-// 可用性。独占整行；远程 VM 的详情页只有这一张卡。
-function renderRemoteInfoCard(vm) {
+// 可用性。独占整行；远程 VM 的详情页只有这一张卡。签名覆盖 rows 与说明文案。
+function remoteCardData(vm) {
   const remote = vm.remote;
-  const card = el("div", "card card-remote");
-  card.appendChild(el("div", "card-label", "远程虚拟机信息"));
-  kvRows(card, [
+  const rows = [
     { label: "远程主机", value: `${remote.host}:${remote.port ?? 22}`, mono: true, cls: "val-net" },
     { label: "SSH 用户", value: remote.user || "—", cls: "val-net" },
     { label: "vmx 路径", value: remote.vmx_path || "—", mono: true, title: remote.vmx_path || "", cls: "val-note" },
@@ -1205,24 +1288,25 @@ function renderRemoteInfoCard(vm) {
       value: remoteDiskText(remote.disk_count, remote.disk_used_bytes, remote.disk_total_bytes),
       cls: "val-disk",
     },
-  ]);
-  card.appendChild(
-    el(
-      "div",
-      "card-detail",
-      remote.vnc_enabled
-        ? "该虚拟机运行在远程主机上，启动/停止通过 SSH 调用 vmrun；网页控制台经服务端转发连接远程 VNC 端口。"
-        : "该虚拟机运行在远程主机上，启动/停止通过 SSH 调用 vmrun；vmx 未开启 VNC，无法在网页控制台查看画面。",
-    ),
-  );
-  appendOverview(card);
+  ];
+  const detail = remote.vnc_enabled
+    ? "该虚拟机运行在远程主机上，启动/停止通过 SSH 调用 vmrun；网页控制台经服务端转发连接远程 VNC 端口。"
+    : "该虚拟机运行在远程主机上，启动/停止通过 SSH 调用 vmrun；vmx 未开启 VNC，无法在网页控制台查看画面。";
+  return { rows, detail, sig: JSON.stringify({ rows, detail }) };
+}
+
+function buildRemoteCard(data) {
+  const card = el("div", "card card-remote");
+  card.appendChild(el("div", "card-label", "远程虚拟机信息"));
+  kvRows(card, data.rows);
+  card.appendChild(el("div", "card-detail", data.detail));
+  return card;
 }
 
 // 硬件与系统卡：运行状态在页头；这里把规格、每块磁盘、显示设备与剪贴板
-// 状态收进同一张定义列表，第二排占一半宽度。
-function renderHardwareCard(vm) {
-  const card = el("div", "card card-hardware");
-  card.appendChild(el("div", "card-label", "硬件与系统"));
+// 状态收进同一张定义列表，第二排占一半宽度。签名直接序列化最终 rows 与
+// 剪贴板文案，磁盘实际占用、缺失/只读标记等动态值都在 rows 里。
+function hardwareCardData(vm) {
   const disks = vm.disks ?? [];
   const capacity = diskUsageText(totalDiskUsedBytes(vm), totalDiskBytes(vm));
   const rows = [
@@ -1266,9 +1350,16 @@ function renderHardwareCard(vm) {
     { label: "输入", value: vm.input || "—" },
     { label: "音频", value: vm.audio ? "开启" : "关闭" },
   );
-  kvRows(card, rows);
-  card.appendChild(el("div", "card-detail", `文本剪贴板：${clipboardStatusText(vm)}`));
-  appendOverview(card);
+  const clipboard = clipboardStatusText(vm);
+  return { rows, clipboard, sig: JSON.stringify({ rows, clipboard }) };
+}
+
+function buildHardwareCard(data) {
+  const card = el("div", "card card-hardware");
+  card.appendChild(el("div", "card-label", "硬件与系统"));
+  kvRows(card, data.rows);
+  card.appendChild(el("div", "card-detail", `文本剪贴板：${data.clipboard}`));
+  return card;
 }
 
 function diskBasename(path) {
@@ -1278,8 +1369,13 @@ function diskBasename(path) {
 }
 
 // 备注卡：第一排固定占 1/3；没有备注时给空态与「编辑」，保持两格等高。
-function renderNotesCard(vm) {
+// 签名就是备注数组本身（JSON 字符串），未变不重建节点。
+function notesCardData(vm) {
   const notes = vm.notes ?? [];
+  return { notes, sig: JSON.stringify(notes) };
+}
+
+function buildNotesCard(notes) {
   const card = el("div", "card card-notes");
   const head = el("div", "card-head");
   head.appendChild(el("div", "card-label", "备注"));
@@ -1297,7 +1393,7 @@ function renderNotesCard(vm) {
   } else {
     for (const line of notes) card.appendChild(el("div", "notes-line val-note", line));
   }
-  appendOverview(card);
+  return card;
 }
 
 // 固件启动方式：后端枚举只有 uefi / kernel（store.Firmware）。kernel 是
@@ -1346,7 +1442,26 @@ function updateChartLegend(legend, vmId) {
   }
 }
 
-function renderChartCard(vm) {
+// 图表卡的结构签名：只放影响卡片节点结构的字段（VM 身份、状态、QMP 是否
+// 可用），不含每 2 秒都变的 stats/sampled_at 与图例数值。
+function chartCardSig(vm) {
+  return JSON.stringify({ id: vm.id, state: vm.state, qmpOk: vm.qmp_ok ?? null });
+}
+
+// 把 vm.stats 转成 chart.js 的采样点；整块 stats 缺失返回 null（显式断线，
+// 避免折线跨缺口连起来）。
+function chartSample(vm) {
+  const stats = vm.stats ?? null;
+  if (!stats) return null;
+  return {
+    cpu: typeof stats.cpu_pct === "number" ? stats.cpu_pct : null,
+    read: typeof stats.disk_read_bps === "number" ? stats.disk_read_bps : null,
+    write: typeof stats.disk_write_bps === "number" ? stats.disk_write_bps : null,
+    sampled_at: stats.sampled_at,
+  };
+}
+
+function buildChartCard(vm) {
   const card = el("div", "card chart-card");
   card.appendChild(el("div", "card-label", "资源占用"));
   const legend = chartLegend();
@@ -1365,32 +1480,26 @@ function renderChartCard(vm) {
       ),
     );
   }
-  appendOverview(card);
-  // 批次重绘时卡片还没进文档，量不到宽高；等整体换入后再挂 canvas。
-  const mount = () => {
-    initChart(host, vm.id);
-    const stats = vm.stats ?? null;
-    if (stats) {
-      pushSample(vm.id, {
-        cpu: typeof stats.cpu_pct === "number" ? stats.cpu_pct : null,
-        read: typeof stats.disk_read_bps === "number" ? stats.disk_read_bps : null,
-        write: typeof stats.disk_write_bps === "number" ? stats.disk_write_bps : null,
-        sampled_at: stats.sampled_at,
-      });
-    } else {
-      // 整块 stats 缺失 = 本次采样未知，显式记一笔断线，避免折线跨缺口连起来。
-      pushSample(vm.id, null);
-    }
-    updateChartLegend(legend, vm.id);
-  };
-  if (overviewBatch) overviewAfterMount = mount;
-  else mount();
+  return { node: card, host, legend };
 }
 
-// 卡⑤ 显示与设备已并入「硬件与系统」卡（renderHardwareCard）。
+// 图表卡节点进入文档后再挂 canvas、喂样本并刷新图例：canvas 需要量到真实
+// 宽高；同一样本的重复推送由 pushSample 内部去重。
+function mountChartCard(entry, vm) {
+  initChart(entry.host, vm.id);
+  pushSample(vm.id, chartSample(vm));
+  updateChartLegend(entry.legend, vm.id);
+}
+
+// 卡⑤ 显示与设备已并入「硬件与系统」卡（hardwareCardData / buildHardwareCard）。
+let warningsSig = null;
+
 function renderWarnings(vm) {
-  clear(refs.warnings);
   const warnings = vm?.warnings ?? [];
+  const sig = JSON.stringify(warnings);
+  if (sig === warningsSig) return;
+  warningsSig = sig;
+  clear(refs.warnings);
   if (!warnings.length) {
     refs.warnings.hidden = true;
     return;
@@ -2482,9 +2591,17 @@ async function openImport() {
   refs.importSummary.textContent = "";
   refs.importResult.hidden = true;
   clear(refs.importResult);
+  // 先展示弹窗再补系统信息，避免 /api/system 慢时点击后界面无反馈。
+  openDialog(refs.importDialog);
+  if (!state.system) {
+    try {
+      await ensureSystem();
+    } catch {
+      // 读不到系统信息时保持空值继续扫描，不阻塞导入扫描。
+    }
+  }
   const root = state.system?.paths?.utm_root;
   if (root) refs.importRoot.value = root;
-  openDialog(refs.importDialog);
   await scanImport();
 }
 
@@ -3500,17 +3617,21 @@ const refreshRemoteQuiet = createRemoteRefresher(
   () => refreshVMs(),
 );
 
+// 系统信息（默认路径、剩余空间等）只在真正需要时获取并缓存；首屏不再
+// 请求 /api/system，避免启动时的版本探测拖慢列表首屏。失败向上抛出，由调用
+// 方决定是否降级。
+async function ensureSystem() {
+  if (state.system) return state.system;
+  state.system = await api.system();
+  return state.system;
+}
+
 async function init() {
   applyTheme(localStorage.getItem("qm-theme") || "system");
   initSidebarResizer();
   bindEvents();
-  const [health, system, vms] = await Promise.allSettled([
-    api.health(),
-    api.system(),
-    api.listVMs(),
-  ]);
+  const [health, vms] = await Promise.allSettled([api.health(), api.listVMs()]);
   if (health.status === "rejected") setConn(false);
-  if (system.status === "fulfilled") state.system = system.value;
   if (vms.status === "fulfilled") applyVMs(vms.value);
   else setConn(false);
 

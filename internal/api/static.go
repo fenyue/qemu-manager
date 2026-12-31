@@ -16,30 +16,138 @@ import (
 	"qemu-manager/web"
 )
 
-// handleIndex serves the embedded index.html with the token placeholder
-// replaced. The token is injected only here, and the page must never be cached.
+// handleIndex serves the embedded index.html with the token and versioned
+// asset URLs injected. The token is injected only here, and the page must
+// never be cached.
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	data, err := web.FS.ReadFile("index.html")
 	if err != nil {
 		writeError(w, qmerr.Wrap("internal", 500, "读取内嵌页面失败", err))
 		return
 	}
-	body := bytes.ReplaceAll(data, []byte("__QM_TOKEN__"), []byte(s.token))
+	body := bytes.ReplaceAll(data, []byte("__QM_STYLE_CSS__"), []byte(s.assetURL("style.css")))
+	body = bytes.ReplaceAll(body, []byte("__QM_APP_JS__"), []byte(s.assetURL("app.js")))
+	body = bytes.ReplaceAll(body, []byte("__QM_TOKEN__"), []byte(s.token))
 	w.Header().Set("Cache-Control", "no-store")
 	s.serveStaticContent(w, r, "index.html", body, "text/html; charset=utf-8")
 }
 
-// handleStatic serves one embedded asset by exact name. There is deliberately no
-// file server and no path joining, so directory traversal is impossible.
-func (s *Server) handleStatic(name, contentType string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		data, err := web.FS.ReadFile(name)
+// staticAssetSpec lists the embedded files exposed under the versioned prefix.
+// The order is part of the assetVersion hash contract: reordering it changes
+// every URL even when no file content changes.
+type staticAssetSpec struct {
+	name        string
+	contentType string
+}
+
+var staticAssetSpecs = []staticAssetSpec{
+	{name: "app.js", contentType: "text/javascript; charset=utf-8"},
+	{name: "api.js", contentType: "text/javascript; charset=utf-8"},
+	{name: "chart.js", contentType: "text/javascript; charset=utf-8"},
+	{name: "ui.js", contentType: "text/javascript; charset=utf-8"},
+	{name: "style.css", contentType: "text/css; charset=utf-8"},
+}
+
+// assetEntry is one precomputed embedded asset. Reading, ETag and gzip work
+// happens once in New so requests only copy bytes and compare headers.
+type assetEntry struct {
+	contentType string
+	etag        string
+	data        []byte
+	gzip        []byte
+}
+
+// immutableAssetCacheControl is only used for versioned URLs whose content is
+// pinned by the hash in the path.
+const immutableAssetCacheControl = "public, max-age=31536000, immutable"
+
+// buildStaticAssets loads the whitelisted assets from web.FS and derives the
+// shared bundle version: sha256 over name+"\x00"+content for each file in
+// staticAssetSpecs order, first 16 hex characters. Failing to read an embedded
+// file is a build error and panics, matching the noVNC FS setup in New.
+func buildStaticAssets() (string, map[string]assetEntry) {
+	hasher := sha256.New()
+	entries := make(map[string]assetEntry, len(staticAssetSpecs))
+	for _, spec := range staticAssetSpecs {
+		data, err := web.FS.ReadFile(spec.name)
 		if err != nil {
-			writeError(w, qmerr.Wrap("internal", 500, "读取内嵌资源失败", err))
+			panic("api: embedded static asset " + spec.name + " is missing: " + err.Error())
+		}
+		hasher.Write([]byte(spec.name))
+		hasher.Write([]byte{0})
+		hasher.Write(data)
+		entry := assetEntry{
+			contentType: spec.contentType,
+			etag:        staticContentETag(data),
+			data:        data,
+		}
+		if isCompressibleContentType(spec.contentType) {
+			zipped, err := gzipBytes(data)
+			if err != nil {
+				panic("api: precompress embedded static asset " + spec.name + ": " + err.Error())
+			}
+			entry.gzip = zipped
+		}
+		entries[spec.name] = entry
+	}
+	return hex.EncodeToString(hasher.Sum(nil))[:16], entries
+}
+
+func (s *Server) assetURL(name string) string {
+	return "/v/" + s.assetVersion + "/" + name
+}
+
+// handleStatic serves one embedded asset by exact name. There is deliberately no
+// file server and no path joining, so directory traversal is impossible. Legacy
+// unversioned routes keep no-cache semantics; the immutable versioned route
+// uses handleVersionedAsset.
+func (s *Server) handleStatic(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		entry, ok := s.assets[name]
+		if !ok {
+			writeError(w, qmerr.Wrap("internal", 500, "读取内嵌资源失败", fmt.Errorf("未知内嵌资源 %q", name)))
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
-		s.serveStaticContent(w, r, name, data, contentType)
+		s.servePreparedAsset(w, r, name, entry)
+	}
+}
+
+// handleVersionedAsset serves one whitelisted asset under the content-derived
+// version prefix. A stale version or non-whitelisted name is a plain 404 so old
+// URLs never silently receive different bytes.
+func (s *Server) handleVersionedAsset(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("file")
+	entry, ok := s.assets[name]
+	if !ok || r.PathValue("ver") != s.assetVersion {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", immutableAssetCacheControl)
+	s.servePreparedAsset(w, r, name, entry)
+}
+
+// servePreparedAsset writes one precomputed entry. Callers set Cache-Control
+// before calling. ETag/If-None-Match 304 and gzip negotiation behave exactly
+// like serveStaticContent; 304 responses carry no Content-Encoding.
+func (s *Server) servePreparedAsset(w http.ResponseWriter, r *http.Request, name string, entry assetEntry) {
+	w.Header().Set("Content-Type", entry.contentType)
+	w.Header().Set("ETag", entry.etag)
+	if entry.gzip != nil {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	if ifNoneMatchHit(r.Header.Get("If-None-Match"), entry.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	payload := entry.data
+	if entry.gzip != nil && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		payload = entry.gzip
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(payload); err != nil {
+		s.logger.Warn("写入静态资源失败", "name", name, "error", err)
 	}
 }
 

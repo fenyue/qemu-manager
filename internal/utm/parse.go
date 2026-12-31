@@ -20,21 +20,30 @@ import (
 const PlutilBinary = "/usr/bin/plutil"
 
 // ParseBundle converts <bundle>/config.plist to JSON with plutil and parses it.
-// The bundle is never written.
+// The bundle is never written. The plist bytes are read by us and fed to plutil
+// on stdin: when the manager runs as a LaunchAgent, a plutil child opening a
+// bundle on an external volume can block on TCC until the timeout fires, while
+// the manager itself reads the same path fine. Reading the bytes here keeps
+// plutil's JSON output byte-identical (and therefore ConfigSHA256 stable).
 func ParseBundle(ctx context.Context, bundlePath string) (*Bundle, error) {
 	abs, err := filepath.Abs(bundlePath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve bundle path: %w", err)
 	}
 	configPath := filepath.Join(abs, "config.plist")
-	if _, err := os.Stat(configPath); err != nil {
-		return nil, qmerr.Wrap("utm_parse_error", 500,
-			fmt.Sprintf("UTM 配置不存在：%s", configPath), err).WithDetail("path", abs)
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		msg := fmt.Sprintf("UTM 配置读取失败：%s", configPath)
+		if os.IsNotExist(err) {
+			msg = fmt.Sprintf("UTM 配置不存在：%s", configPath)
+		}
+		return nil, qmerr.Wrap("utm_parse_error", 500, msg, err).WithDetail("path", abs)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, PlutilBinary, "-convert", "json", "-o", "-", configPath)
+	cmd := exec.CommandContext(ctx, PlutilBinary, "-convert", "json", "-o", "-", "-")
+	cmd.Stdin = bytes.NewReader(raw)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

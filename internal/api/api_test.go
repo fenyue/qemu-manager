@@ -317,10 +317,10 @@ func (f *fakeBackend) ServerInfo(ctx context.Context) app.ServerInfo {
 	return app.ServerInfo{Version: "test", Platform: "test/test"}
 }
 
-func newTestHandler(t *testing.T, backend Backend) http.Handler {
+func newTestServer(t *testing.T, backend Backend) *Server {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	server := New(Options{
+	return New(Options{
 		Backend:    backend,
 		Token:      testToken,
 		LocalToken: testToken,
@@ -328,7 +328,11 @@ func newTestHandler(t *testing.T, backend Backend) http.Handler {
 		Version:    "test",
 		Logger:     logger,
 	})
-	return server.Handler()
+}
+
+func newTestHandler(t *testing.T, backend Backend) http.Handler {
+	t.Helper()
+	return newTestServer(t, backend).Handler()
 }
 
 type requestOptions struct {
@@ -726,7 +730,10 @@ func TestScanImportISOs(t *testing.T) {
 }
 
 func TestStaticAndSecurityHeaders(t *testing.T) {
-	handler := newTestHandler(t, &fakeBackend{})
+	server := newTestServer(t, &fakeBackend{})
+	handler := server.Handler()
+	versionedStyle := "/v/" + server.assetVersion + "/style.css"
+	versionedApp := "/v/" + server.assetVersion + "/app.js"
 
 	rec := doRequest(t, handler, http.MethodGet, "/", nil, requestOptions{})
 	if rec.Code != http.StatusOK {
@@ -738,6 +745,18 @@ func TestStaticAndSecurityHeaders(t *testing.T) {
 	}
 	if strings.Contains(body, "__QM_TOKEN__") {
 		t.Fatal("token placeholder not replaced")
+	}
+	if !strings.Contains(body, `href="`+versionedStyle+`"`) {
+		t.Fatalf("versioned style link missing: %s", body[:min(len(body), 500)])
+	}
+	if !strings.Contains(body, `src="`+versionedApp+`"`) {
+		t.Fatalf("versioned app script missing: %s", body[:min(len(body), 500)])
+	}
+	if strings.Contains(body, "__QM_STYLE_CSS__") || strings.Contains(body, "__QM_APP_JS__") {
+		t.Fatal("asset placeholder not replaced")
+	}
+	if strings.Contains(body, `href="/style.css"`) || strings.Contains(body, `src="/app.js"`) {
+		t.Fatal("index still references legacy unversioned assets")
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("index cache-control = %q", rec.Header().Get("Cache-Control"))

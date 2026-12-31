@@ -21,7 +21,7 @@ import (
 
 const testPassword = "test-password-1"
 
-func newAuthTestHandler(t *testing.T, backend Backend, addr string, tlsMode bool) (http.Handler, *auth.Manager) {
+func newAuthTestServer(t *testing.T, backend Backend, addr string, tlsMode bool) (*Server, *auth.Manager) {
 	t.Helper()
 	manager := auth.New(auth.Options{StateDir: t.TempDir()})
 	if _, err := manager.EnsureInitialized(testPassword); err != nil {
@@ -37,6 +37,12 @@ func newAuthTestHandler(t *testing.T, backend Backend, addr string, tlsMode bool
 		Version: "test",
 		Logger:  logger,
 	})
+	return server, manager
+}
+
+func newAuthTestHandler(t *testing.T, backend Backend, addr string, tlsMode bool) (http.Handler, *auth.Manager) {
+	t.Helper()
+	server, manager := newAuthTestServer(t, backend, addr, tlsMode)
 	return server.Handler(), manager
 }
 
@@ -66,7 +72,9 @@ func sessionCookie(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
 }
 
 func TestExternalRequiresLogin(t *testing.T) {
-	handler, _ := newAuthTestHandler(t, &fakeBackend{}, "0.0.0.0:8787", true)
+	server, _ := newAuthTestServer(t, &fakeBackend{}, "0.0.0.0:8787", true)
+	handler := server.Handler()
+	versionedStyle := "/v/" + server.assetVersion + "/style.css"
 	const host = "192.168.1.51:8787"
 	const remote = "192.168.1.9:40000"
 	const origin = "https://192.168.1.51:8787"
@@ -107,9 +115,43 @@ func TestExternalRequiresLogin(t *testing.T) {
 		t.Fatalf("login referrer policy = %q", rec.Header().Get("Referrer-Policy"))
 	}
 	// The login page's stylesheet must load before a session exists.
+	if !strings.Contains(rec.Body.String(), `href="`+versionedStyle+`"`) {
+		t.Fatalf("login page stylesheet not versioned: %s", rec.Body.String())
+	}
 	rec = doRequest(t, handler, http.MethodGet, "/style.css", nil, requestOptions{host: host, remoteAddr: remote})
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/css") {
 		t.Fatalf("login stylesheet: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	rec = doRequest(t, handler, http.MethodGet, versionedStyle, nil, requestOptions{host: host, remoteAddr: remote})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("versioned login stylesheet: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("versioned stylesheet cache = %q", got)
+	}
+	// Versioned JS modules still require a session, matching legacy /app.js.
+	for _, jsPath := range []string{
+		"/v/" + server.assetVersion + "/app.js",
+		"/v/" + server.assetVersion + "/api.js",
+		"/v/" + server.assetVersion + "/chart.js",
+		"/v/" + server.assetVersion + "/ui.js",
+		"/app.js",
+	} {
+		rec = doRequest(t, handler, http.MethodGet, jsPath, nil, requestOptions{host: host, remoteAddr: remote})
+		if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "/login?next=") {
+			t.Fatalf("%s without session: %d %q", jsPath, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+	wrongVersionStyle := "/v/"
+	if server.assetVersion == "0000000000000000" {
+		wrongVersionStyle += "1111111111111111"
+	} else {
+		wrongVersionStyle += "0000000000000000"
+	}
+	wrongVersionStyle += "/style.css"
+	rec = doRequest(t, handler, http.MethodGet, wrongVersionStyle, nil, requestOptions{host: host, remoteAddr: remote})
+	if rec.Code == http.StatusOK {
+		t.Fatalf("wrong-version stylesheet served without session: %d", rec.Code)
 	}
 	rec = doRequest(t, handler, http.MethodGet, "/login?next=%2Fapi%2Fvms", nil, requestOptions{host: host, remoteAddr: remote})
 	if !strings.Contains(rec.Body.String(), `name="next" value="/api/vms"`) {

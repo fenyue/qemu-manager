@@ -1589,9 +1589,10 @@ func PortHolder(port int) string
 
 ### 9.11 静态页
 
-- `GET /`：读 `web.FS` 的 `index.html`，把 `__QM_TOKEN__` 替换为 token，`Cache-Control: no-store`，CSP/安全头。
-- `GET /app.js`、`/api.js`、`/ui.js`、`/style.css`：embed 读取，`Cache-Control: no-cache`，正确 MIME。
-- 其它路径：404；**不使用 `http.FileServer` 指向磁盘**，无目录穿越面。
+- `GET /` 与 `GET /login`：保持 `Cache-Control: no-store`，并由服务端注入版本化资源 URL。`index.html` 模板占位 `__QM_STYLE_CSS__` / `__QM_APP_JS__`，服务端替换为 `/v/<assetVersion>/style.css` / `/v/<assetVersion>/app.js`，再把 `__QM_TOKEN__` 替换为 token；`login.html` 用 `{{.StyleHref}}` 注入 `/v/<assetVersion>/style.css`。CSP/安全头不变。
+- 版本化静态资源 `GET /v/<assetVersion>/<file>`：`assetVersion` 为 5 个嵌入资源（`app.js`、`api.js`、`chart.js`、`ui.js`、`style.css`，固定顺序）按「名字 + `\0` + 内容」拼接后 sha256 的前 16 位十六进制。仅白名单内文件名且版本匹配才返回 200（否则 404），响应 `Cache-Control: public, max-age=31536000, immutable`；ETag 与 gzip 在启动时预计算，304/`Accept-Encoding`（含 q=0）语义同旧路由。相对 import 自动落在同一版本前缀下，无需改写 JS。
+- 旧路由 `GET /app.js`、`/chart.js`、`/api.js`、`/ui.js`、`/style.css` 保留，`Cache-Control: no-cache`，正确 MIME；其它路径 404；**不使用 `http.FileServer` 指向磁盘**，无目录穿越面。
+- 未登录豁免仅限 `/login`、`/logout`、`/style.css` 与当前版本的 `/v/<assetVersion>/style.css`；JS 模块仍需登录。
 - 安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'`。
 
 ### 9.12 网页控制台 WebSocket 代理与自愈
@@ -1687,7 +1688,8 @@ func PortHolder(port int) string
   <dialog id="dlg-unblock" class="modal">…</dialog>
   <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
 
-  <script type="module" src="/app.js"></script>
+  <!-- 模板占位 __QM_APP_JS__ 由服务端渲染时替换为 /v/<assetVersion>/app.js -->
+  <script type="module" src="/v/<assetVersion>/app.js"></script>
 </body>
 ```
 
