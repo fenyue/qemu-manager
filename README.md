@@ -64,6 +64,8 @@ qemu-manager/                 # 发行目录
   isos/                       # 放 ISO 的默认目录
 ```
 
+GitHub Releases 的 Linux 便携包由 `.github/workflows/release.yml` 在 GitHub Actions 上在线构建：`qemu-manager-<版本>-linux-amd64.tar.gz` 与 `qemu-manager-<版本>-linux-arm64.tar.gz`（同一个 `qemu-manager/` 目录结构，各带 `.sha256`）。推送 `v*` 标签会自动跑 gofmt/vet/test 并构建上传；已有标签可在 Actions 里用 workflow_dispatch 补挂。
+
 - 配置查找顺序：`--config` → 可执行文件同目录 `config.json` → 状态目录 `config.json`；优先级 **命令行 > 环境变量 > config.json > 平台默认**。
 - 配置里的相对路径按 config.json 所在目录解析，所以整个目录可以整体拷走。
 - QEMU 查找顺序：`--qemu-bin`/`QM_QEMU_BIN` → config.json → 可执行文件旁 `qemu/bin/` 或 `qemu/` → 平台常见安装目录 → `PATH`。固件先找 `qemu/share/qemu/`。
@@ -430,6 +432,8 @@ bash -n scripts/*.sh
 ```
 
 `scripts/build-dist.sh` 设置 `BUNDLE_HOST_QEMU=1` 时会给宿主平台包内置一份可搬迁 QEMU（约 374 MB）；macOS 宿主走 `install-qemu --auto`，固定打包 10.2.2 而不是开发机 Homebrew 里的版本；否则解压后运行 `install-qemu`。
+
+GitHub Actions 工作流 `.github/workflows/release.yml`：推送 `v*` 标签（或手动 workflow_dispatch 指定已有标签）时在 ubuntu 上跑 gofmt/vet/test，并交叉构建 `linux/amd64`、`linux/arm64` 便携包，上传到对应 Release 与 workflow artifacts。
 
 完整端到端验收（UTM 手动停止/恢复、导入、启停、改内存、新建/删除、hash 不变、LaunchAgent）见 `docs/acceptance.md`（设计与实施拆分在 `docs/design.md`、`docs/plan.md`）。编码阶段不会真实执行 `install-service`/`uninstall-service`，也不会启动 QEMU。
 
