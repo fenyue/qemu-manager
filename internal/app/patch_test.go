@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -14,6 +15,9 @@ import (
 )
 
 func TestPatchNetworkModeBridged(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("socket_vmnet bridged network is macOS-only")
+	}
 	svc, _, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, nil)
 

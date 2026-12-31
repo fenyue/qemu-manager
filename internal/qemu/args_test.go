@@ -52,6 +52,7 @@ func testVM(t *testing.T, cfg config.Config, disks []store.Disk) *store.VM {
 	return &store.VM{
 		ID:       testVMID,
 		Name:     "2403-5902",
+		Machine:  "virt",
 		Source:   store.SourceUTM,
 		MemoryMB: 2048,
 		CPUs:     2,
@@ -516,6 +517,9 @@ func TestBuildPlanSharedNAT(t *testing.T) {
 }
 
 func TestBuildPlanBridged(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("socket_vmnet bridged network is macOS-only")
+	}
 	cfg := testConfig(t)
 	vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
 	vm.Network.Mode = "bridged"
@@ -547,6 +551,9 @@ func TestBuildPlanBridged(t *testing.T) {
 }
 
 func TestBuildPlanBridgedMissingService(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("socket_vmnet bridged network is macOS-only")
+	}
 	cfg := testConfig(t)
 	vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
 	vm.Network.Mode = "bridged"

@@ -10,6 +10,10 @@ on:
         description: "Existing release tag to attach Linux assets to (e.g. v0.2.5)"
         required: true
         type: string
+      ref:
+        description: "Code ref to build (defaults to the tag above)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -20,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref_name }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -48,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref_name }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
