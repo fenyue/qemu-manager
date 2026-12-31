@@ -1,0 +1,138 @@
+QEMU Manager 部署说明
+=====================
+
+更新日期：2026-12-31
+适用版本：v0.2.5 及以后
+
+本文覆盖两种部署方式：Docker 容器部署（推荐，多架构）与 Linux 二进制便携包部署。
+macOS 的 LaunchAgent 安装见 README.md 第 3 章；全部细节以 README.md 为准。
+
+
+一、Docker 部署（推荐）
+----------------------
+
+1. 镜像
+
+   ghcr.io/fenyue/qemu-manager:latest
+
+   多架构：linux/amd64、linux/arm64、linux/arm/v7（推 v* 标签时由
+   .github/workflows/docker.yml 自动构建推送；也可手动 dispatch）。
+   镜像内已含 Debian bookworm 的 QEMU（qemu-system-x86、qemu-system-arm、
+   qemu-utils）、iputils-ping 与对应架构 UEFI 固件，宿主机无需另装 QEMU。
+
+2. 方式一：docker run
+
+       mkdir -p data/state data/vms data/isos data/utm
+       sudo chown -R 1000:1000 data      # 容器以 uid 1000 运行
+       docker run -d --name qemu-manager \
+         -p 38787:8787 \
+         -v "$PWD/data/state:/data/state" \
+         -v "$PWD/data/vms:/data/vms" \
+         -v "$PWD/data/isos:/data/isos" \
+         -v "$PWD/data/utm:/data/utm" \
+         -e QM_PASSWORD='建议至少8位的密码' \
+         ghcr.io/fenyue/qemu-manager:latest
+
+   浏览器访问 http://<宿主IP>:38787 。
+
+3. 方式二：docker compose
+
+   仓库根 docker-compose.yml 即示例，先建目录并改属主，然后：
+
+       docker compose up -d
+
+   compose 文件内注释提供了：本地构建（build: .）、/dev/kvm 挂载、
+   host 网络、QM_PASSWORD 环境变量的开启方法。
+
+4. 数据卷清单（bind 挂载，属主需为 uid 1000）
+
+   /data/state  config.json、token、登录密码文件、VM 状态
+   /data/vms    VM 目录与磁盘镜像
+   /data/isos   ISO 镜像
+   /data/utm    UTM 导入根（.utm 包的扫描/导入目录）
+
+5. 首次配置与登录
+
+   - 首次启动 entrypoint 自动生成 /data/state/config.json：
+     listen 0.0.0.0:8787、目录为容器内绝对路径、auto_install_qemu=false、
+     固件路径按镜像内实际文件写入；文件已存在则不覆盖，可挂入自己的配置。
+     唯一例外：已存在 config.json 里固件 code/vars 指向的文件在本镜像
+     不存在时（换架构复用同一数据卷），entrypoint 会探测当前镜像的实际
+     固件路径并原地改写这两个字段，其余字段不动。
+   - 首次登录账号默认 admin。推荐用环境变量 QM_PASSWORD 初始化密码；
+     不设则在 /data/state/initial-password.txt 写入默认凭据（0600），
+     首次登录后立即改密并删除该文件。
+
+6. KVM 硬件加速
+
+   Linux 宿主机有 /dev/kvm 时挂载（compose 里取消注释 devices 段或
+   docker run 加 --device /dev/kvm）即可启用 kvm 加速；没有时服务自动
+   退回 tcg 软件模拟（慢但可用）。macOS/Windows 宿主没有 KVM，始终 tcg。
+
+7. host 网络与局域网扫描
+
+   compose 里 network_mode: host（注释模板）可跳过端口映射，服务直接
+   监听宿主 0.0.0.0:8787。设置页的局域网扫描走宿主协议栈逐 IP ping 以
+   发现桥接 VM 的真实 IP：bridge 模式下通常也可达，但宿主防火墙/NAT
+   可能干扰；需要完整桥接发现体验时优先 host 网络。NAT 客户机
+   （10.0.2.x 虚拟网段）不进宿主 ARP 表，扫描发现不了，属已知限制。
+
+8. 安全边界（务必阅读）
+
+   - 容器内删除 VM 功能不可用，属预期行为：删除要求「TCP 回环来源 +
+     Host 为 localhost + 本机管理口令」双重门，容器场景来源不是回环，
+     一律 403 delete_forbidden，没有豁免开关。需要删除时在宿主机用
+     二进制部署的管理面操作。
+   - 禁止把 5910-5999（VNC）、2200-2299（SSH）、4400-4499（串口）映射
+     到公网：VNC 无密码，外部访问必须且只经 8787 的 noVNC（有登录会话）。
+   - 设置页的「测试连接」（SSH 凭据校验）当前不校验主机密钥（实现用
+     ssh.InsecureIgnoreHostKey，防不了中间人）：建议仅在可信局域网使用；
+     后续可加 known_hosts 校验。
+   - 8787 是纯 HTTP，只暴露在可信局域网；公网加密请前置反向代理。
+
+9. 架构与固件差异
+
+   linux/amd64   OVMF   /usr/share/OVMF/OVMF_CODE_4M.fd（x86 客户机 UEFI）
+   linux/arm64   AAVMF  /usr/share/AAVMF/AAVMF_CODE.fd（ARM64 客户机 UEFI）
+   linux/arm/v7  AAVMF32 /usr/share/AAVMF/AAVMF32_CODE.fd（来自 qemu-efi-arm）
+
+   每个镜像只带本架构客户机固件：arm 镜像里 x86 客户机仅 BIOS 启动可用
+   （未装 ovmf）。arm/v7 固件不受限（qemu-efi-arm 为 Debian arch:all 包）。
+
+
+二、Linux 二进制便携包部署
+--------------------------
+
+1. 从 GitHub Release 下载 qemu-manager-<版本>-linux-<amd64|arm64>.tar.gz
+   并校验 sha256。
+
+2. 解压后目录内含：qemu-manager（静态编译单文件）、config.json（示例）、
+   config.example.json、start.sh、README.md、drivers/（9000 机型内核与
+   profiles）。宿主机需自行安装 QEMU（debian/ubuntu：qemu-system-x86
+   qemu-system-arm qemu-utils）。
+
+3. 按需编辑 config.json（listen/state_dir/vms_dir/iso_dirs 等，路径须为
+   绝对路径），然后：
+
+       ./start.sh                 # 前台；或
+       ./qemu-manager serve --config config.json --listen 0.0.0.0:8787
+
+4. 首次登录与密码：同上文 Docker 第 5 条（默认凭据文件/或 QM_PASSWORD
+   环境变量），改密用：
+
+       printf '新密码\n' | ./qemu-manager set-password --data <state 目录>
+
+5. 局域网访问注意：与 Docker 相同，二进制部署在本机回环访问可删 VM，
+   非回环（局域网 IP）访问的删除同样受回环门限制；5910-5999/2200-2299
+   同样禁止对公网开放。
+
+
+三、常见问题
+------------
+
+- 登录页打不开：确认容器/服务已启动、端口映射正确（示例宿主端口 38787）、
+  防火墙放行；docker logs qemu-manager 查看启动日志。
+- 新建 VM 提示加速器问题：宿主无 /dev/kvm 时会自动用 tcg，属正常降级。
+- 文件已存在不覆盖：/data/state/config.json 与登录凭据只在首次生成，
+  重复部署不会覆盖既有配置（固件路径失效会自动改写，见上文第 5 条）。
+- 更多排障：README.md 第 10 章；端口表：README.md 第 7 章。

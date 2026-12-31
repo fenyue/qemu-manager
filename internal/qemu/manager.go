@@ -200,11 +200,38 @@ type Manager struct {
 
 	locks sync.Map // vm id -> *sync.Mutex
 
+	// scanMu guards the settings-page subnet scan config. app.Service pushes
+	// it on save and at startup; the guest-IP refresh reads it on every ARP
+	// miss.
+	scanMu      sync.Mutex
+	scanEnabled bool
+	scanCIDRs   []string
+
 	quit chan struct{}
 	wg   sync.WaitGroup
 }
 
 var _ Controller = (*Manager)(nil)
+
+// ScanConfigSetter is the minimal surface app.Service uses to push the
+// settings-page scan config into the manager; a type assertion (instead of
+// widening Controller) keeps test fakes unaffected.
+type ScanConfigSetter interface {
+	SetScanConfig(enabled bool, cidrs []string)
+}
+
+// scanKick is the package-level seam for tests; production uses the
+// throttled background kick.
+var scanKick = kickSubnetScan
+
+// SetScanConfig stores the settings-page subnet scan config (mutex
+// protected, replaceable at any time; takes effect on the next ARP miss).
+func (m *Manager) SetScanConfig(enabled bool, cidrs []string) {
+	m.scanMu.Lock()
+	m.scanEnabled = enabled
+	m.scanCIDRs = append([]string(nil), cidrs...)
+	m.scanMu.Unlock()
+}
 
 // New is an alias for NewManager (plan.md names the constructor "New").
 func New(cfg config.Config, st *store.Store) *Manager { return NewManager(cfg, st) }
@@ -645,6 +672,9 @@ func (m *Manager) queryGuestIPState(id, endpoint string, qmp *Client, firstSeen 
 		if ip := arpLookup(bridgeMAC); ip != "" {
 			return []string{ip}, IPStateARP
 		}
+		if ip := m.scanRecheck(bridgeMAC); ip != "" {
+			return []string{ip}, IPStateARP
+		}
 	} else if uips, ok := m.queryUserNet(id, qmp, firstSeen); ok {
 		return uips, IPStateUserNet
 	}
@@ -655,6 +685,25 @@ func (m *Manager) queryGuestIPState(id, endpoint string, qmp *Client, firstSeen 
 		return nil, IPStateProbing
 	}
 	return ips, state
+}
+
+// scanRecheck runs after an ARP lookup miss for a bridged guest: when the
+// settings-page scan is enabled it kicks one throttled background subnet
+// scan round (10 s apart, single round in flight) and re-reads the host ARP
+// table. The scan is asynchronous, so this round usually still misses and
+// the following 5 s refresh picks the answer up. With scanning disabled the
+// behavior is exactly as before (an empty answer).
+func (m *Manager) scanRecheck(mac string) string {
+	m.scanMu.Lock()
+	enabled, cidrs := m.scanEnabled, m.scanCIDRs
+	m.scanMu.Unlock()
+	if !enabled || len(cidrs) == 0 {
+		return ""
+	}
+	scanKick(cidrs)
+	// Plain table re-read: the broadcast sweep already ran inside the
+	// preceding arpLookup call, so no second ping is needed here.
+	return lookupARPByMAC(mac)
 }
 
 // bridgeMAC returns the canonical MAC to query in the host ARP table for a

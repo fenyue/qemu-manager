@@ -106,4 +106,15 @@ export const api = {
     request(`/api/vms/${encodeURIComponent(id)}/networks`, { method: "POST", body }),
   removeNetwork: (id, index) =>
     request(`/api/vms/${encodeURIComponent(id)}/networks/${index}`, { method: "DELETE" }),
+  // 全局设置：GET 用于回填（密码永不回显，只带 password_set 布尔）；
+  // PUT 保存，ssh.password 缺省=保留、空串=清除、非空=设置。
+  getSettings: () => request("/api/settings"),
+  saveSettings: (body) => request("/api/settings", { method: "PUT", body }),
+  // 测试客户机 SSH 连接：ip 必填，port/user/password 缺省回落已保存凭据，
+  // 返回 {ok, message}，message 为后端生成的中文说明。
+  sshTest: (body) => request("/api/settings/ssh-test", { method: "POST", body }),
+  // 修改登录密码：先验旧密码，旧密码错误时后端返回 401（中文 error）。
+  changePassword: (body) => request("/api/auth/password", { method: "POST", body }),
+  // 服务器只读信息：版本/平台/目录/QEMU/监听地址/运行时长。
+  serverInfo: () => request("/api/server-info"),
 };

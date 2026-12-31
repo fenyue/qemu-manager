@@ -1194,6 +1194,8 @@ func PortHolder(port int) string
 | `unsupported_network_mode` | 400 | 请求非 user NAT |
 | `log_tail_too_large` | 400 | tail > 2000 |
 | `token_missing` / `token_invalid` | 401 | 写请求 token 缺失/错误 |
+| `invalid_credentials` | 401 | 改密时旧密码不正确（不触发前端登录跳转） |
+| `too_many_requests` | 429 | 登录或改密连续失败锁定，Retry-After 给出等待秒数 |
 | `origin_forbidden` / `host_forbidden` | 403 | CSRF/DNS rebinding 防护 |
 | `not_found` | 404 | VM/资源不存在 |
 | `delete_forbidden` | 403 | 删除不是本机来源，或缺少/错误本机管理口令 |

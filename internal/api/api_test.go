@@ -62,6 +62,10 @@ type fakeBackend struct {
 
 	remoteSetupInfoFn func() app.RemoteSetupInfo
 	remoteScriptFn    func(string) ([]byte, bool)
+
+	setSettingsFn func(app.SettingsRequest) (app.SettingsView, error)
+	sshTestFn     func(context.Context, app.SSHTestRequest) (app.SSHTestResult, error)
+	serverInfoFn  func(context.Context) app.ServerInfo
 }
 
 func (f *fakeBackend) List(ctx context.Context) ([]app.VMView, error) {
@@ -282,6 +286,31 @@ func (f *fakeBackend) RefreshRemoteState(id string) (string, error) {
 		return f.refreshRemoteStateFn(id)
 	}
 	return "running", nil
+}
+
+func (f *fakeBackend) Settings() app.SettingsView {
+	return app.SettingsView{ScanCIDRs: []string{}, SSH: app.SSHView{Port: 22}}
+}
+
+func (f *fakeBackend) SetSettings(req app.SettingsRequest) (app.SettingsView, error) {
+	if f.setSettingsFn != nil {
+		return f.setSettingsFn(req)
+	}
+	return app.SettingsView{ScanCIDRs: []string{}, SSH: app.SSHView{Port: 22}}, nil
+}
+
+func (f *fakeBackend) SSHTest(ctx context.Context, req app.SSHTestRequest) (app.SSHTestResult, error) {
+	if f.sshTestFn != nil {
+		return f.sshTestFn(ctx, req)
+	}
+	return app.SSHTestResult{OK: true, Message: "连接成功"}, nil
+}
+
+func (f *fakeBackend) ServerInfo(ctx context.Context) app.ServerInfo {
+	if f.serverInfoFn != nil {
+		return f.serverInfoFn(ctx)
+	}
+	return app.ServerInfo{Version: "test", Platform: "test/test"}
 }
 
 func newTestHandler(t *testing.T, backend Backend) http.Handler {

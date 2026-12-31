@@ -1444,6 +1444,45 @@ input.conn-value {
   color: var(--muted);
 }
 
+/* 全局设置弹窗：四组表单以小标题分隔；服务器信息为只读标签/值两列。 */
+.settings-group {
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-group:last-of-type {
+  border-bottom: none;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.settings-group h3 {
+  font-size: 14px;
+  margin: 0 0 10px;
+}
+
+.server-info {
+  display: grid;
+  gap: 6px;
+}
+
+.server-info-row {
+  display: flex;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.server-info-label {
+  flex: 0 0 6.5em;
+  color: var(--muted);
+}
+
+.server-info-value {
+  overflow-wrap: anywhere;
+}
+
 .setup-step-list {
   margin: 0 0 4px;
   padding-left: 20px;

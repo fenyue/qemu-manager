@@ -25,6 +25,7 @@
         <button id="btn-import" type="button">导入</button>
         <button id="btn-groups" type="button" title="管理虚拟机分组">分组</button>
         <button id="btn-remote-sync" type="button" title="从远程 VMware 主机同步虚拟机列表">同步 VMware</button>
+        <button id="btn-app-settings" type="button" title="服务器设置：扫描网段 / SSH 凭据 / 登录密码">设置</button>
       </div>
       <ul id="vm-list" class="vm-list" role="listbox" aria-label="虚拟机列表"></ul>
       <div id="list-empty" class="empty" hidden>暂无虚拟机</div>
@@ -472,6 +473,69 @@
       <div class="modal-actions">
         <button type="button" data-close>取消</button>
         <button id="btn-remote-save" type="submit" class="primary">保存并同步</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-app-settings" class="modal wide">
+    <form id="form-app-settings">
+      <h2>设置</h2>
+
+      <section class="settings-group">
+        <h3>局域网扫描</h3>
+        <label class="check"><input id="app-scan-enabled" type="checkbox"> 启用局域网扫描（辅助发现桥接虚拟机的 IP）</label>
+        <label class="field">自定义扫描网段（每行一个 CIDR）
+          <textarea id="app-scan-cidrs" rows="3" spellcheck="false" placeholder="192.168.1.0/24"></textarea>
+        </label>
+        <p class="hint">未配置网段时仅通过广播发现桥接虚拟机；配置后会对网段内地址逐一探测，单个网段最多 4096 个地址。</p>
+      </section>
+
+      <section class="settings-group">
+        <h3>客户机 SSH 凭据</h3>
+        <div class="grid2">
+          <label class="field">SSH 端口
+            <input id="app-ssh-port" type="number" min="1" max="65535" step="1" placeholder="22">
+          </label>
+          <label class="field">用户名
+            <input id="app-ssh-user" type="text" maxlength="64" autocomplete="off" placeholder="例如 root">
+          </label>
+        </div>
+        <label class="field">密码
+          <input id="app-ssh-password" type="password" autocomplete="new-password" spellcheck="false" placeholder="未设置">
+        </label>
+        <p class="hint">密码只用于连接客户机，保存后不再显示；留空表示保持不变。</p>
+        <div class="scan-row">
+          <label class="field grow">测试 IP
+            <input id="app-ssh-test-ip" type="text" placeholder="例如 192.168.1.69">
+          </label>
+          <button id="btn-ssh-test" type="button">测试连接</button>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h3>登录密码</h3>
+        <div class="grid2">
+          <label class="field">当前密码
+            <input id="app-pwd-old" type="password" autocomplete="new-password" spellcheck="false">
+          </label>
+          <label class="field">新密码
+            <input id="app-pwd-new" type="password" autocomplete="new-password" spellcheck="false">
+          </label>
+          <label class="field">确认新密码
+            <input id="app-pwd-confirm" type="password" autocomplete="new-password" spellcheck="false">
+          </label>
+        </div>
+        <p class="hint">三项都留空表示不改登录密码；修改成功后其他已登录的浏览器会话失效，当前页面保持登录。</p>
+      </section>
+
+      <section class="settings-group">
+        <h3>服务器信息</h3>
+        <div id="app-server-info" class="server-info"></div>
+      </section>
+
+      <div class="modal-actions">
+        <button type="button" data-close>取消</button>
+        <button id="btn-app-settings-save" type="submit" class="primary">保存</button>
       </div>
     </form>
   </dialog>

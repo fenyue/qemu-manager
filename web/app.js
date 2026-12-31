@@ -176,6 +176,21 @@ const refs = {
   remoteSetupSteps: $("remote-setup-steps"),
   remoteSetupKeys: $("remote-setup-keys"),
   remoteSetupScripts: $("remote-setup-scripts"),
+  btnAppSettings: $("btn-app-settings"),
+  appSettingsDialog: $("dlg-app-settings"),
+  appSettingsForm: $("form-app-settings"),
+  appSettingsSave: $("btn-app-settings-save"),
+  appScanEnabled: $("app-scan-enabled"),
+  appScanCidrs: $("app-scan-cidrs"),
+  appSshPort: $("app-ssh-port"),
+  appSshUser: $("app-ssh-user"),
+  appSshPassword: $("app-ssh-password"),
+  appSshTestIp: $("app-ssh-test-ip"),
+  btnSshTest: $("btn-ssh-test"),
+  appPwdOld: $("app-pwd-old"),
+  appPwdNew: $("app-pwd-new"),
+  appPwdConfirm: $("app-pwd-confirm"),
+  appServerInfo: $("app-server-info"),
 };
 
 function currentVM() {
@@ -2939,6 +2954,169 @@ async function runRemoteSync() {
   }
 }
 
+/* ------------------------------ 全局设置 ------------------------------ */
+
+// 全局设置弹窗：打开时并行拉取设置与服务器信息；密码永不回显，
+// 只按后端的 password_set 布尔切换占位文案。
+async function openAppSettings() {
+  openDialog(refs.appSettingsDialog);
+  refs.appSettingsSave.disabled = false;
+  void loadAppSettings();
+  void loadServerInfo();
+}
+
+async function loadAppSettings() {
+  try {
+    const settings = await api.getSettings();
+    refs.appScanEnabled.checked = Boolean(settings?.scan_enabled);
+    refs.appScanCidrs.value = Array.isArray(settings?.scan_cidrs)
+      ? settings.scan_cidrs.join("\n")
+      : "";
+    const ssh = settings?.ssh ?? {};
+    refs.appSshPort.value =
+      Number.isInteger(ssh.port) && ssh.port > 0 ? String(ssh.port) : "";
+    refs.appSshUser.value = ssh.user ?? "";
+    refs.appSshPassword.value = "";
+    refs.appSshPassword.placeholder = ssh.password_set ? "已配置——留空保持不变" : "未设置";
+  } catch (err) {
+    showError(err);
+  }
+}
+
+// 服务器信息只读渲染：后端字段逐一映射中文标签，全部走 textContent。
+async function loadServerInfo() {
+  clear(refs.appServerInfo);
+  refs.appServerInfo.appendChild(el("p", "hint", "读取中…"));
+  try {
+    const info = await api.serverInfo();
+    const rows = [
+      ["版本", info?.version],
+      ["Go 版本", info?.go_version],
+      ["平台", info?.platform],
+      ["数据目录", info?.data_dir],
+      ["虚拟机目录", info?.vms_dir],
+      ["QEMU 路径", info?.qemu_path],
+      ["QEMU 版本", info?.qemu_version],
+      ["监听地址", info?.listen],
+      ["运行时长", formatUptime(info?.uptime_s)],
+    ];
+    clear(refs.appServerInfo);
+    for (const [label, value] of rows) {
+      const row = el("div", "server-info-row");
+      row.appendChild(el("span", "server-info-label", label));
+      row.appendChild(el("span", "server-info-value mono", value || "—"));
+      refs.appServerInfo.appendChild(row);
+    }
+  } catch {
+    clear(refs.appServerInfo);
+    refs.appServerInfo.appendChild(
+      el("p", "hint", "服务器信息读取失败，请关闭后重新打开设置。"),
+    );
+  }
+}
+
+// textarea 每行一个 CIDR：去首尾空白、丢空行；网段合法性由后端校验，
+// 校验失败时后端返回中文 error，走 showError 展示。
+function cidrsFromTextarea() {
+  return refs.appScanCidrs.value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+async function submitAppSettings(event) {
+  event.preventDefault();
+  const portText = refs.appSshPort.value.trim();
+  const port = Number.parseInt(portText, 10);
+  if (portText && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    toast("SSH 端口需为 1-65535 的整数", "error");
+    refs.appSshPort.focus();
+    return;
+  }
+  const oldPwd = refs.appPwdOld.value;
+  const newPwd = refs.appPwdNew.value;
+  const confirmPwd = refs.appPwdConfirm.value;
+  if (oldPwd || newPwd || confirmPwd) {
+    if (!oldPwd) {
+      toast("修改登录密码需要先输入当前密码", "error");
+      refs.appPwdOld.focus();
+      return;
+    }
+    if (!newPwd) {
+      toast("请输入新密码", "error");
+      refs.appPwdNew.focus();
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      toast("两次输入的新密码不一致", "error");
+      refs.appPwdConfirm.focus();
+      return;
+    }
+  }
+  refs.appSettingsSave.disabled = true;
+  try {
+    const ssh = { user: refs.appSshUser.value.trim() };
+    if (Number.isInteger(port)) ssh.port = port;
+    // 密码只在输入非空时携带（缺省=保留），避免把已存密码误清掉。
+    if (refs.appSshPassword.value) ssh.password = refs.appSshPassword.value;
+    await api.saveSettings({
+      scan_enabled: refs.appScanEnabled.checked,
+      scan_cidrs: cidrsFromTextarea(),
+      ssh,
+    });
+    toast("设置已保存", "success");
+    if (oldPwd && newPwd) {
+      try {
+        await api.changePassword({ old_password: oldPwd, new_password: newPwd });
+        toast("密码已修改", "success");
+        refs.appPwdOld.value = "";
+        refs.appPwdNew.value = "";
+        refs.appPwdConfirm.value = "";
+      } catch (err) {
+        // 旧密码错误等情况：扫描/SSH 已保存成功，只有登录密码没改成——
+        // 分开说明避免误解，保留弹窗与输入让用户改完再存。
+        const reason =
+          err instanceof ApiError ? friendlyErrorMessage(err) : String(err?.message ?? err);
+        toast(`设置已保存；登录密码未修改：${reason}`, "error");
+        refs.appSettingsSave.disabled = false;
+        return;
+      }
+    }
+    closeDialog(refs.appSettingsDialog);
+  } catch (err) {
+    showError(err);
+    refs.appSettingsSave.disabled = false;
+  }
+}
+
+// 测试客户机 SSH 连接：只携带非空字段，未填的由后端回落已保存凭据。
+async function submitSshTest() {
+  const ip = refs.appSshTestIp.value.trim();
+  if (!ip) {
+    toast("请填写要测试的客户机 IP", "error");
+    refs.appSshTestIp.focus();
+    return;
+  }
+  const body = { ip };
+  const port = Number.parseInt(refs.appSshPort.value, 10);
+  if (Number.isInteger(port) && port >= 1 && port <= 65535) body.port = port;
+  const user = refs.appSshUser.value.trim();
+  if (user) body.user = user;
+  if (refs.appSshPassword.value) body.password = refs.appSshPassword.value;
+  refs.btnSshTest.disabled = true;
+  refs.btnSshTest.textContent = "测试中…";
+  try {
+    const result = await api.sshTest(body);
+    if (result?.ok) toast(result.message || "SSH 连接成功", "success");
+    else toast(result?.message || "SSH 连接失败", "error");
+  } catch (err) {
+    showError(err);
+  } finally {
+    refs.btnSshTest.disabled = false;
+    refs.btnSshTest.textContent = "测试连接";
+  }
+}
+
 /* ------------------------------- events ------------------------------- */
 
 function bindEvents() {
@@ -2960,6 +3138,9 @@ function bindEvents() {
   refs.importSelected.addEventListener("click", submitImport);
   refs.remoteSync.addEventListener("click", onRemoteSyncClick);
   refs.remoteForm.addEventListener("submit", submitRemoteConfig);
+  refs.btnAppSettings.addEventListener("click", openAppSettings);
+  refs.appSettingsForm.addEventListener("submit", submitAppSettings);
+  refs.btnSshTest.addEventListener("click", submitSshTest);
   refs.settingsForm.addEventListener("submit", submitSettings);
   $("settings-net-mode").addEventListener("change", syncSettingsNetworkMode);
   $("settings-ssh").addEventListener("change", syncSettingsNetworkMode);

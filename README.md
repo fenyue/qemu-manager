@@ -438,3 +438,68 @@ GitHub Actions 工作流 `.github/workflows/release.yml`：推送 `v*` 标签（
 完整端到端验收（UTM 手动停止/恢复、导入、启停、改内存、新建/删除、hash 不变、LaunchAgent）见 `docs/acceptance.md`（设计与实施拆分在 `docs/design.md`、`docs/plan.md`）。编码阶段不会真实执行 `install-service`/`uninstall-service`，也不会启动 QEMU。
 
 代码结构：`cmd/qemu-manager`（CLI/install-qemu/服务安装）、`internal/config`（配置/平台路径/config.json/token）、`internal/auth`（PBKDF2 密码/会话/限速）、`internal/utm`（plist 解析/归一）、`internal/store`（vms.json）、`internal/qemu`（argv/进程/QMP/端口/锁，含 Windows 进程与 QMP TCP）、`internal/app`（编排/扫描/便携导入/机型 profile/剪贴板）、`internal/api`（HTTP/静态页/noVNC/WS 代理）、`internal/launchd`（LaunchAgent）、`web`（内嵌 UI 与 noVNC）、`drivers`（9000 机型内核/initrd/profiles）、`deploy`（plist 模板）、`scripts`（构建/打包/驱动复制）。
+
+## 14. Docker 部署
+
+镜像：`ghcr.io/fenyue/qemu-manager:latest`，多架构 `linux/amd64`、`linux/arm64`、`linux/arm/v7`，由 `.github/workflows/docker.yml` 在推 `v*` 标签（或手动 dispatch）时构建推送 GHCR。运行层 `debian:bookworm-slim` 自带发行版 QEMU（qemu-system-x86/arm、qemu-utils、iputils-ping）与对应架构的 EDK2 UEFI 固件，宿主机无需安装 QEMU。仓库根另有 `docker-compose.yml` 示例。
+
+### 14.1 docker run 启动
+
+```bash
+mkdir -p data/state data/vms data/isos data/utm
+sudo chown -R 1000:1000 data   # 容器以 uid 1000 运行，bind 挂载目录需可写
+docker run -d --name qemu-manager \
+  -p 38787:8787 \
+  -v "$PWD/data/state:/data/state" \
+  -v "$PWD/data/vms:/data/vms" \
+  -v "$PWD/data/isos:/data/isos" \
+  -v "$PWD/data/utm:/data/utm" \
+  -e QM_PASSWORD='建议至少8位的密码' \
+  ghcr.io/fenyue/qemu-manager:latest
+# 浏览器访问 http://<宿主IP>:38787
+```
+
+Linux 宿主机有 `/dev/kvm` 时可加 `--device /dev/kvm` 启用硬件加速；没有也能跑，程序自动退回 `tcg` 软件模拟（慢但可用）。macOS/Windows 宿主没有 KVM，始终 tcg。
+
+### 14.2 docker compose 启动
+
+```bash
+mkdir -p data/state data/vms data/isos data/utm && sudo chown -R 1000:1000 data
+docker compose up -d
+```
+
+compose 示例含：卷挂载、`/dev/kvm`（注释模板）、`network_mode: host`（注释模板）、`QM_PASSWORD`（注释模板）、`restart: unless-stopped`；把 `image` 行换成 `build: .` 即本地构建。
+
+### 14.3 卷清单与首次配置
+
+| 容器内路径 | 内容 |
+|---|---|
+| `/data/state` | config.json、token、密码文件、VM 状态等 |
+| `/data/vms` | VM 目录与磁盘镜像 |
+| `/data/isos` | ISO 镜像（也可在设置页另加目录） |
+| `/data/utm` | UTM 导入根（`.utm` 包的扫描/导入目录） |
+
+首次启动 entrypoint 自动生成 `/data/state/config.json`（listen `0.0.0.0:8787`、目录均为容器内绝对路径、`auto_install_qemu=false`、固件路径按镜像内实际文件写入）；文件已存在则不覆盖，可直接挂入自己改好的配置。唯一例外：已存在的 config.json 里固件 code/vars 指向的文件在本镜像不存在时（如换架构复用同一数据卷），entrypoint 启动时会探测当前镜像的实际固件路径并原地改写这两个字段，其余字段不动。
+
+首次登录账号默认 `admin`。推荐用 `QM_PASSWORD` 环境变量初始化密码；不设则按裸机逻辑在 `/data/state/initial-password.txt` 写入默认凭据（0600）——首次登录后立即改密并删除该文件。
+
+### 14.4 host 网络与局域网扫描
+
+`network_mode: host` 跳过端口映射，服务直接监听宿主 `0.0.0.0:8787`。设置页的局域网扫描用于发现桥接 VM 的真实 IP：扫描走宿主网络协议栈逐 IP ping，bridge（端口映射）模式下出站 ping 通常也经宿主协议栈可达，但宿主防火墙/NAT 规则可能干扰；需要完整桥接发现体验（含 ARP 表读取）时优先 host 网络。NAT 客户机（10.0.2.x 虚拟网段）本就不进宿主 ARP 表，扫描发现不了，属已知限制。
+
+### 14.5 安全边界（重要）
+
+- **容器内删除功能不可用，属预期行为**：删除 VM 要求「TCP 回环来源 + Host 为 localhost + 本机管理口令」双重门（回环安全边界，无豁免开关）。容器里 Web 请求经端口映射/网桥进入，来源不再是回环，`DELETE /api/vms/{id}` 一律 403 `delete_forbidden`。需要删除 VM 时在宿主机用二进制部署的管理面操作。
+- **禁止把 5910-5999（VNC）与 2200-2299（SSH）映射到公网**：VNC 无密码，外部访问必须且只经 8787 的 noVNC 代理（有登录会话与写 token 保护）。同理不要映射 4400-4499（串口）。
+- 设置页的「测试连接」（SSH 凭据校验）当前**不校验主机密钥**（实现用 `ssh.InsecureIgnoreHostKey`，防不了中间人）：建议仅在可信局域网使用；后续可加 known_hosts 校验。
+- 8787 是纯 HTTP：只暴露在可信局域网；需要公网加密请前置反向代理终止 HTTPS。
+
+### 14.6 架构与固件差异
+
+| 镜像架构 | QEMU 模拟器 | UEFI 固件（客户机） |
+|---|---|---|
+| linux/amd64 | x86_64/i386 | OVMF（`/usr/share/OVMF/OVMF_CODE_4M.fd`） |
+| linux/arm64 | aarch64/arm | AAVMF（`/usr/share/AAVMF/AAVMF_CODE.fd`） |
+| linux/arm/v7 | arm/aarch64 | AAVMF32（`/usr/share/AAVMF/AAVMF32_CODE.fd`，来自 qemu-efi-arm） |
+
+每个镜像只带本架构客户机固件：arm 镜像里 x86 客户机仍可用 BIOS 启动（qemu-system-x86 已装），但 x86 UEFI 启动不可用（未装 ovmf）；跨架构 TCG 模拟本身也极慢，一般不要这样用。arm/v7 的固件包 qemu-efi-arm 为 Debian arch:all 包，提供 AAVMF32 固件，arm/v7 的 UEFI 客户机不受限。

@@ -28,15 +28,21 @@ type PortAllocator interface {
 
 // Service implements the app side of design.md §2.1.
 type Service struct {
-	cfg    config.Config
-	store  *store.Store
-	mgr    qemu.Controller
-	log    *slog.Logger
-	alloc  PortAllocator
-	remote *RemoteManager
+	cfg      config.Config
+	store    *store.Store
+	mgr      qemu.Controller
+	log      *slog.Logger
+	alloc    PortAllocator
+	remote   *RemoteManager
+	settings *settingsStore
 
 	started time.Time
 	now     func() time.Time
+
+	// qemuVerMu/qemuVersion cache the one-shot qemu-img --version answer for
+	// ServerInfo; failures stay uncached and retry on the next call.
+	qemuVerMu   sync.Mutex
+	qemuVersion string
 
 	// Test seams for external side effects. New installs the real
 	// implementations; package-local tests replace them.
@@ -104,12 +110,16 @@ func New(cfg config.Config, st *store.Store, mgr qemu.Controller, log *slog.Logg
 		log:             log,
 		alloc:           qemu.NewAllocator(cfg),
 		remote:          newRemoteManager(cfg, log),
+		settings:        newSettingsStore(cfg.StateDir, log),
 		started:         time.Now(),
 		now:             time.Now,
 		driftCache:      make(map[string]driftVerdict),
 		refreshInterval: defaultRefreshInterval,
 		refreshThrottle: defaultRefreshThrottle,
 	}
+	// Persisted settings apply at startup too: a saved scan config keeps
+	// driving IP discovery across restarts without the settings page.
+	s.applyScanConfig(s.settings.Load())
 	s.probeBindable = func(vm *store.VM, port int) error {
 		return qemu.ProbeBindable(cfg, vm, port)
 	}

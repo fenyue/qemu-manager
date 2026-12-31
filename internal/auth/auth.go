@@ -363,6 +363,18 @@ func (m *Manager) Delete(token string) {
 	m.mu.Unlock()
 }
 
+// KeepSession re-inserts token after a password change so the browser that
+// performed the change stays logged in while SetPassword dropped every other
+// session. Unknown or empty tokens are ignored.
+func (m *Manager) KeepSession(token string) {
+	if token == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sessions[token] = m.now().Add(m.ttl)
+}
+
 // Locked reports whether ip is temporarily blocked after repeated failures.
 func (m *Manager) Locked(ip string) (retryAfter time.Duration, locked bool) {
 	m.mu.Lock()

@@ -71,6 +71,15 @@ type Backend interface {
 	// string ("running"/"stopped"). Remote records run a probe-one round trip
 	// and persist the result; local records re-read the cached view.
 	RefreshRemoteState(id string) (string, error)
+	// Settings returns the settings-page view; the stored password never
+	// leaves the settings file (only the password_set boolean).
+	Settings() app.SettingsView
+	// SetSettings validates, persists and immediately applies the form.
+	SetSettings(app.SettingsRequest) (app.SettingsView, error)
+	// SSHTest dials one guest SSH endpoint with password auth (5 s budget).
+	SSHTest(context.Context, app.SSHTestRequest) (app.SSHTestResult, error)
+	// ServerInfo returns the read-only server facts for the settings page.
+	ServerInfo(context.Context) app.ServerInfo
 }
 
 // Options configures the HTTP server.
@@ -197,6 +206,11 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/remotes/refresh", s.handleRemoteRefresh)
 	mux.HandleFunc("GET /api/isos", s.handleISOs)
 	mux.HandleFunc("GET /api/profiles", s.handleProfiles)
+	mux.HandleFunc("GET /api/settings", s.handleSettingsGet)
+	mux.HandleFunc("PUT /api/settings", s.handleSettingsPut)
+	mux.HandleFunc("POST /api/settings/ssh-test", s.handleSSHTest)
+	mux.HandleFunc("POST /api/auth/password", s.handlePasswordChange)
+	mux.HandleFunc("GET /api/server-info", s.handleServerInfo)
 
 	mux.HandleFunc("GET /login", s.handleLoginGet)
 	mux.HandleFunc("POST /login", s.handleLoginPost)

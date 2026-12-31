@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"qemu-manager/internal/app"
+	"qemu-manager/internal/auth"
 	"qemu-manager/internal/qmerr"
 )
 
@@ -416,6 +417,114 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 		profiles = []app.ProfileInfo{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles})
+}
+
+// handleSettingsGet returns the settings view. The stored password never
+// appears in the payload — only the password_set boolean.
+func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.backend.Settings())
+}
+
+// handleSettingsPut validates and applies the settings form. The password
+// field semantics are fixed in the contract: absent = keep, "" = clear,
+// non-empty = set.
+func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
+	var req app.SettingsRequest
+	if err := decodeJSON(w, r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	view, err := s.backend.SetSettings(req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// handleSSHTest tries one SSH password login against a guest with the given
+// (or stored) credentials.
+func (s *Server) handleSSHTest(w http.ResponseWriter, r *http.Request) {
+	var req app.SSHTestRequest
+	if err := decodeJSON(w, r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.backend.SSHTest(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleServerInfo returns the read-only server facts for the settings page.
+func (s *Server) handleServerInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.backend.ServerInfo(r.Context()))
+}
+
+// changePasswordRequest is the POST /api/auth/password body.
+type changePasswordRequest struct {
+	OldPassword string `json:"old_password"`
+	NewPassword string `json:"new_password"`
+}
+
+// handlePasswordChange verifies the old password before SetPassword; a wrong
+// old password is a 401 with a Chinese message and feeds a dedicated per-IP
+// throttle bucket (not the login bucket: the HTTP layer only redirects to the
+// login page on auth_required, so invalid_credentials must not trigger that
+// redirect, and a password-change lockout must not lock the login form or vice
+// versa — behind Docker port mapping every browser shares one source IP).
+// SetPassword drops every session, then the caller's own cookie is re-instated
+// so the browser that changed the password stays logged in while all other
+// sessions die.
+func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeError(w, qmerr.New(qmerr.CodeAuthRequired, http.StatusServiceUnavailable, "登录未启用"))
+		return
+	}
+	var req changePasswordRequest
+	if err := decodeJSON(w, r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	ip := clientIP(r)
+	// 独立限速桶：与登录失败计数隔离，避免改密失败锁死登录，或攻击者
+	// 借登录失败锁住另一端口/共享源 IP 下的改密管理员（Docker 端口映射
+	// 下所有访问者同源 IP）。Why: login and password change must not share
+	// failure counters.
+	lockKey := "pwd|" + ip
+	if retry, locked := s.auth.Locked(lockKey); locked {
+		seconds := int(retry.Seconds())
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		s.logger.Warn("password change locked", "ip", ip, "retry_after_s", seconds)
+		writeError(w, qmerr.New(qmerr.CodeTooManyRequests, http.StatusTooManyRequests,
+			"尝试次数过多，请在 "+strconv.Itoa(seconds)+" 秒后重试"))
+		return
+	}
+	// Capture the caller's session state before SetPassword drops every
+	// session: only a previously valid cookie may be re-instated afterwards.
+	var currentToken string
+	if cookie, err := r.Cookie(auth.CookieName); err == nil && s.auth.Valid(cookie.Value) {
+		currentToken = cookie.Value
+	}
+	if !s.auth.Verify(s.auth.Username(), req.OldPassword) {
+		s.auth.Failure(lockKey)
+		writeError(w, qmerr.New(qmerr.CodeInvalidCredentials, http.StatusUnauthorized, "旧密码不正确"))
+		return
+	}
+	s.auth.Success(lockKey)
+	if err := s.auth.SetPassword(req.NewPassword); err != nil {
+		writeError(w, qmerr.Wrap(qmerr.CodeInvalidArgument, http.StatusBadRequest, "新密码不符合要求", err))
+		return
+	}
+	if currentToken != "" {
+		s.auth.KeepSession(currentToken)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // handleRemoteGet returns {"remote": <config|null>}; null means the host is

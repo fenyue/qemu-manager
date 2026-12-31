@@ -1,0 +1,29 @@
+# QEMU Manager 容器部署示例。
+# 镜像为 GHCR 多架构（linux/amd64、linux/arm64、linux/arm/v7）。
+# 本地构建替代：注释掉 image 行，改用下面注释的 build 行。
+services:
+  qemu-manager:
+    image: ghcr.io/fenyue/qemu-manager:latest
+    # build: .
+    ports:
+      # 宿主 38787 → 容器 8787；浏览器访问 http://<宿主IP>:38787
+      - "38787:8787"
+    volumes:
+      # bind 挂载目录属主需为 uid 1000（容器以非 root 运行）：
+      #   sudo chown -R 1000:1000 ./data
+      - ./data/state:/data/state
+      - ./data/vms:/data/vms
+      - ./data/isos:/data/isos
+      - ./data/utm:/data/utm
+    # Linux 宿主有 KVM 时取消注释启用硬件加速；无 /dev/kvm 时服务自动用
+    # tcg 软件模拟（慢但可用）。macOS/Windows 宿主没有 KVM，保持注释。
+    # devices:
+    #   - /dev/kvm:/dev/kvm
+    # 局域网扫描发现桥接 VM、或希望 VM 端口直接监听宿主网络时，可改用
+    # host 网络（ports 段失效，服务直接监听宿主 0.0.0.0:8787）：
+    # network_mode: host
+    # 首次登录密码初始化（也可首次启动后在 /data/state/initial-password.txt
+    # 查看默认凭据；不要把真实密码提交进本文件）：
+    # environment:
+    #   QM_PASSWORD: "建议至少8位的密码"
+    restart: unless-stopped
