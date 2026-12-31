@@ -66,22 +66,17 @@ func runInstallService(args []string, stdout, stderr io.Writer) int {
 	agent := launchd.Config{
 		BinPath:    bin,
 		Addr:       cfg.ListenAddr,
-		TLS:        cfg.TLS,
-		TLSCert:    cfg.TLSCert,
-		TLSKey:     cfg.TLSKey,
-		TLSHosts:   cfg.TLSHosts,
 		StateDir:   cfg.StateDir,
 		UTMRoot:    cfg.UTMRoot,
 		ConfigPath: cfg.ConfigFile,
 		Home:       home,
 		UID:        os.Getuid(),
 	}
-	// The LaunchAgent template defaults to external HTTPS access. An explicit
-	// --listen/--addr/--manager-port keeps whatever the user asked for, which is
-	// how a machine switches back to 127.0.0.1 without TLS.
+	// The LaunchAgent template defaults to external HTTP access on
+	// 0.0.0.0:8787. An explicit --listen/--addr/--manager-port keeps whatever
+	// the user asked for.
 	if !hasListenFlag(rest) {
 		agent.Addr = launchd.DefaultAddr
-		agent.TLS = true
 	}
 
 	if !opts.dryRun {
@@ -178,9 +173,9 @@ launchctl bootstrap/enable/kickstart gui/<uid>。真实安装拒绝 /Volumes 下
   --listen/--addr/--manager-port  写入 ProgramArguments
   --skip-local-network  安装后不自动配置 macOS 本地网络放行
 
-未显式指定监听地址时，模板按外部模式安装：--listen 0.0.0.0:8787 --tls。
-切回本机模式：install-service --listen 127.0.0.1:8787（不加 --tls）。
---tls --tls-cert --tls-key --tls-host 会原样透传。
+未显式指定监听地址时，模板按外部模式安装：--listen 0.0.0.0:8787（纯 HTTP）。
+切回本机模式：install-service --listen 127.0.0.1:8787。
+--tls --tls-cert --tls-key --tls-host 为已弃用兼容参数，仍可解析但运行时忽略，不再写入 plist。
 
 macOS 真实安装后会运行 setup-local-network：自动检测当前局域网网段并提示
 管理员授权；写入后需重启 macOS 才生效。不需要时可加 --skip-local-network。

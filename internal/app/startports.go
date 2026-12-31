@@ -11,9 +11,10 @@ import (
 // reassignBusyPorts makes recorded ports startable before a start/restart.
 //
 // Ownership is checked first so a port held by another VM always keeps the
-// existing 409: automatic reassignment must never steal it. Pinned ports (the
-// user picked them in the UI) are never moved; a busy pinned port returns a 409
-// naming the holder. Serial ports have no pin flag and are always automatic.
+// existing 409: automatic reassignment must never steal it. VNC and SSH ports
+// are fixed once assigned: only a manual edit in the UI moves them, so a busy
+// port returns a 409 naming the holder instead of silently switching. Serial
+// ports have no fixed mode and are still reassigned automatically.
 //
 // The new ports are persisted before the caller starts QEMU. If persistence
 // fails, nothing is started.
@@ -37,7 +38,7 @@ func (s *Service) reassignBusyPorts(vm *store.VM) ([]PortChange, error) {
 	changes := make([]PortChange, 0, 1)
 
 	if vm.Display.VNCPort > 0 {
-		next, change, err := s.reassignOne(vm, qemu.PortVNC, vm.Display.VNCPort, used, avoid, vm.Overrides.VNCPort != nil)
+		next, change, err := s.reassignOne(vm, qemu.PortVNC, vm.Display.VNCPort, used, avoid, true)
 		if err != nil {
 			return nil, err
 		}
@@ -52,7 +53,7 @@ func (s *Service) reassignBusyPorts(vm *store.VM) ([]PortChange, error) {
 			if fwd.HostPort <= 0 {
 				continue
 			}
-			next, change, err := s.reassignOne(vm, qemu.PortSSH, fwd.HostPort, used, avoid, vm.Overrides.SSHHostPort != nil)
+			next, change, err := s.reassignOne(vm, qemu.PortSSH, fwd.HostPort, used, avoid, true)
 			if err != nil {
 				return nil, err
 			}
@@ -117,7 +118,7 @@ func (s *Service) reassignOne(vm *store.VM, kind qemu.Kind, port int, used, avoi
 	holder := s.portHolderFor(port)
 	if pinned {
 		return 0, nil, qmerr.New("port_in_use", 409,
-			fmt.Sprintf("%s 端口 %d %s；该端口是你手动指定的，请在连接地址或设置里改端口",
+			fmt.Sprintf("%s 端口 %d %s；端口分配后固定不变，请在连接地址或设置里手动改端口",
 				kind, port, holderPhrase(holder))).
 			WithDetail("port", port).
 			WithDetail("kind", string(kind)).

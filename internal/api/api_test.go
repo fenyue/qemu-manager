@@ -16,6 +16,7 @@ import (
 	"qemu-manager/internal/app"
 	"qemu-manager/internal/qemu"
 	"qemu-manager/internal/qmerr"
+	"qemu-manager/internal/store"
 )
 
 const testToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -25,6 +26,9 @@ type fakeBackend struct {
 	getFn        func(context.Context, string) (app.VMView, error)
 	createFn     func(context.Context, app.CreateRequest) (app.VMView, error)
 	patchFn      func(context.Context, string, app.PatchRequest) (app.VMView, error)
+	addDiskFn    func(context.Context, string, app.AddDiskRequest) (app.VMView, error)
+	addNetworkFn func(context.Context, string, app.AddNetworkRequest) (app.VMView, error)
+	removeNetFn  func(context.Context, string, int) (app.VMView, error)
 	deleteFn     func(context.Context, string, bool) error
 	startFn      func(context.Context, string) (app.VMView, error)
 	stopFn       func(context.Context, string, bool, time.Duration) (app.VMView, error)
@@ -45,7 +49,19 @@ type fakeBackend struct {
 
 	guestIPsFn func(string) ([]string, string)
 
-	importUUIDsFn func(context.Context, []string) app.ImportResult
+	importUUIDsFn  func(context.Context, []string) app.ImportResult
+	remoteConfigFn func() app.RemoteConfig
+
+	remoteSetConfigFn func(app.RemoteConfigRequest) (app.RemoteConfig, error)
+
+	syncRemoteFn func(context.Context) (app.RemoteSyncResult, error)
+
+	refreshRemoteFn func(context.Context) (app.RemoteSyncResult, error)
+
+	refreshRemoteStateFn func(string) (string, error)
+
+	remoteSetupInfoFn func() app.RemoteSetupInfo
+	remoteScriptFn    func(string) ([]byte, bool)
 }
 
 func (f *fakeBackend) List(ctx context.Context) ([]app.VMView, error) {
@@ -81,6 +97,27 @@ func (f *fakeBackend) Create(ctx context.Context, req app.CreateRequest) (app.VM
 func (f *fakeBackend) Patch(ctx context.Context, id string, req app.PatchRequest) (app.VMView, error) {
 	if f.patchFn != nil {
 		return f.patchFn(ctx, id, req)
+	}
+	return app.VMView{ID: id}, nil
+}
+
+func (f *fakeBackend) AddDisk(ctx context.Context, id string, req app.AddDiskRequest) (app.VMView, error) {
+	if f.addDiskFn != nil {
+		return f.addDiskFn(ctx, id, req)
+	}
+	return app.VMView{ID: id}, nil
+}
+
+func (f *fakeBackend) AddNetwork(ctx context.Context, id string, req app.AddNetworkRequest) (app.VMView, error) {
+	if f.addNetworkFn != nil {
+		return f.addNetworkFn(ctx, id, req)
+	}
+	return app.VMView{ID: id}, nil
+}
+
+func (f *fakeBackend) RemoveNetwork(ctx context.Context, id string, index int) (app.VMView, error) {
+	if f.removeNetFn != nil {
+		return f.removeNetFn(ctx, id, index)
 	}
 	return app.VMView{ID: id}, nil
 }
@@ -194,6 +231,57 @@ func (f *fakeBackend) ImportUUIDs(ctx context.Context, uuids []string) app.Impor
 		return f.importUUIDsFn(ctx, uuids)
 	}
 	return app.ImportResult{Imported: []app.VMView{}, Skipped: []app.ImportSkip{}, Failed: []app.ImportFailure{}}
+}
+
+func (f *fakeBackend) RemoteConfig() app.RemoteConfig {
+	if f.remoteConfigFn != nil {
+		return f.remoteConfigFn()
+	}
+	return app.RemoteConfig{}
+}
+
+func (f *fakeBackend) RemoteSetupInfo() app.RemoteSetupInfo {
+	if f.remoteSetupInfoFn != nil {
+		return f.remoteSetupInfoFn()
+	}
+	return app.RemoteSetupInfo{}
+}
+
+func (f *fakeBackend) RemoteScript(name string) ([]byte, bool) {
+	if f.remoteScriptFn != nil {
+		return f.remoteScriptFn(name)
+	}
+	return nil, false
+}
+
+func (f *fakeBackend) RemoteSetConfig(req app.RemoteConfigRequest) (app.RemoteConfig, error) {
+	if f.remoteSetConfigFn != nil {
+		return f.remoteSetConfigFn(req)
+	}
+	return app.RemoteConfig{Host: req.Host, Port: req.Port, User: req.User}, nil
+}
+
+func (f *fakeBackend) SyncRemote(ctx context.Context) (app.RemoteSyncResult, error) {
+	if f.syncRemoteFn != nil {
+		return f.syncRemoteFn(ctx)
+	}
+	return app.RemoteSyncResult{}, nil
+}
+
+func (f *fakeBackend) RefreshRemote(ctx context.Context) (app.RemoteSyncResult, error) {
+	if f.refreshRemoteFn != nil {
+		return f.refreshRemoteFn(ctx)
+	}
+	return app.RemoteSyncResult{}, nil
+}
+
+// RefreshRemoteState mirrors the console gate's refresh seam: remote records
+// re-measure before the running/VNC gate decides.
+func (f *fakeBackend) RefreshRemoteState(id string) (string, error) {
+	if f.refreshRemoteStateFn != nil {
+		return f.refreshRemoteStateFn(id)
+	}
+	return "running", nil
 }
 
 func newTestHandler(t *testing.T, backend Backend) http.Handler {
@@ -762,5 +850,279 @@ func TestPatchClearStartBlockContract(t *testing.T) {
 	}
 	if !got.ClearStartBlock {
 		t.Fatalf("clear_start_block not decoded into PatchRequest: %+v", got)
+	}
+}
+
+// TestPatchGroupContract pins the group PATCH round-trip through the HTTP
+// layer: the JSON body decodes into PatchRequest.Group, an absent field stays
+// nil (leave untouched), and the response carries the group back in VMView.
+func TestPatchGroupContract(t *testing.T) {
+	var got app.PatchRequest
+	backend := &fakeBackend{
+		patchFn: func(_ context.Context, _ string, req app.PatchRequest) (app.VMView, error) {
+			got = req
+			group := ""
+			if req.Group != nil {
+				group = *req.Group
+			}
+			return app.VMView{ID: "x", Group: group}, nil
+		},
+	}
+	handler := newTestHandler(t, backend)
+
+	rec := doRequest(t, handler, http.MethodPatch, "/api/vms/x",
+		[]byte(`{"group":"开发"}`), requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch group: %d %s", rec.Code, rec.Body.String())
+	}
+	if got.Group == nil || *got.Group != "开发" {
+		t.Fatalf("group not decoded into PatchRequest: %+v", got)
+	}
+	var view app.VMView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode patch response: %v", err)
+	}
+	if view.Group != "开发" {
+		t.Fatalf("response group = %q, want 开发", view.Group)
+	}
+
+	// Absent group must stay nil so the handler leaves the stored value alone.
+	rec = doRequest(t, handler, http.MethodPatch, "/api/vms/x",
+		[]byte(`{}`), requestOptions{token: testToken})
+	if rec.Code != http.StatusOK || got.Group != nil {
+		t.Fatalf("absent group decoded as non-nil: %+v (%d)", got, rec.Code)
+	}
+}
+
+// TestRemoteRoutes pins the /api/remotes response shapes: GET wraps the
+// config in {"remote": <cfg|null>} (null when unconfigured) and the sync
+// counts pass through untouched. The frontend keys on the wrapper field, so
+// a flat object regression here reads as "always unconfigured".
+func TestRemoteRoutes(t *testing.T) {
+	// 未配置：GET 必须是 {"remote":null}。
+	backend := &fakeBackend{}
+	handler := newTestHandler(t, backend)
+	rec := doRequest(t, handler, http.MethodGet, "/api/remotes", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get unconfigured: %d %s", rec.Code, rec.Body.String())
+	}
+	var unconfigured map[string]any
+	decodeBody(t, rec, &unconfigured)
+	if v, ok := unconfigured["remote"]; !ok || v != nil {
+		t.Fatalf("未配置时 remote 应为 null，实际：%v", unconfigured)
+	}
+
+	// PUT 落配置，之后 GET 返回 {"remote":{"host":...}}。
+	var putReq app.RemoteConfigRequest
+	backend.remoteSetConfigFn = func(req app.RemoteConfigRequest) (app.RemoteConfig, error) {
+		putReq = req
+		return app.RemoteConfig{Host: req.Host, Port: req.Port, User: req.User}, nil
+	}
+	backend.remoteConfigFn = func() app.RemoteConfig {
+		return app.RemoteConfig{Host: "192.168.1.69", Port: 22, User: "user"}
+	}
+	rec = doRequest(t, handler, http.MethodPut, "/api/remotes",
+		[]byte(`{"host":"192.168.1.69","port":22,"user":"user"}`), requestOptions{token: testToken})
+	if rec.Code != http.StatusOK || putReq.Host != "192.168.1.69" || putReq.User != "user" {
+		t.Fatalf("put: %d req=%+v body=%s", rec.Code, putReq, rec.Body.String())
+	}
+	rec = doRequest(t, handler, http.MethodGet, "/api/remotes", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get configured: %d %s", rec.Code, rec.Body.String())
+	}
+	var wrapped struct {
+		Remote *app.RemoteConfig `json:"remote"`
+	}
+	decodeBody(t, rec, &wrapped)
+	if wrapped.Remote == nil || wrapped.Remote.Host != "192.168.1.69" || wrapped.Remote.SSHPort() != 22 {
+		t.Fatalf("配置后 remote 应包含 host/port，实际：%+v", wrapped.Remote)
+	}
+
+	// sync 计数原样透传。
+	backend.syncRemoteFn = func(context.Context) (app.RemoteSyncResult, error) {
+		return app.RemoteSyncResult{Total: 1, Imported: 1, Updated: 0}, nil
+	}
+	rec = doRequest(t, handler, http.MethodPost, "/api/remotes/sync", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync: %d %s", rec.Code, rec.Body.String())
+	}
+	var sync app.RemoteSyncResult
+	decodeBody(t, rec, &sync)
+	if sync.Total != 1 || sync.Imported != 1 || sync.Updated != 0 {
+		t.Fatalf("sync 计数应透传 {1,1,0}，实际：%+v", sync)
+	}
+
+	// refresh 计数原样透传（页面打开时的轻量刷新入口）。
+	refreshCalled := 0
+	backend.refreshRemoteFn = func(context.Context) (app.RemoteSyncResult, error) {
+		refreshCalled++
+		return app.RemoteSyncResult{Total: 2, Imported: 0, Updated: 2, Skipped: 1}, nil
+	}
+	rec = doRequest(t, handler, http.MethodPost, "/api/remotes/refresh", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh: %d %s", rec.Code, rec.Body.String())
+	}
+	var refreshed app.RemoteSyncResult
+	decodeBody(t, rec, &refreshed)
+	if refreshed.Total != 2 || refreshed.Updated != 2 || refreshed.Skipped != 1 || refreshCalled != 1 {
+		t.Fatalf("refresh 计数应透传 {2,0,2,1}，实际：%+v called=%d", refreshed, refreshCalled)
+	}
+}
+
+// TestVNCRemoteGateRefreshesRemoteState pins the console gate's refresh step:
+// an SSH failure and a measured "stopped" must both refuse with 409 but with
+// distinguishable Chinese messages.
+func TestVNCRemoteGateRefreshesRemoteState(t *testing.T) {
+	remoteVM := app.VMView{
+		ID:     "RM-AAAAAAAAAAAA",
+		State:  "stopped", // 旧缓存：Win 机器上可能已手动开机
+		Source: store.SourceVMwareRemote,
+		Remote: &store.RemoteInfo{Host: "127.0.0.1", Port: 22, User: "user",
+			VMXPath: `F:\vmware\kylin\kylin.vmx`, VNCEnabled: true, VNCPort: 5902},
+		Display: app.DisplayView{VNCPort: 5902},
+	}
+
+	t.Run("refresh fails", func(t *testing.T) {
+		backend := &fakeBackend{
+			getFn: func(context.Context, string) (app.VMView, error) { return remoteVM, nil },
+			refreshRemoteStateFn: func(string) (string, error) {
+				return "", errors.New("ssh: connection refused")
+			},
+		}
+		handler := newTestHandler(t, backend)
+		rec := doRequest(t, handler, http.MethodGet, "/ws/vnc/"+remoteVM.ID, nil, requestOptions{token: testToken})
+		if rec.Code != http.StatusConflict || errorCode(t, rec) != qmerr.CodeVNCUnavailable {
+			t.Fatalf("SSH 不通应 409 vnc_unavailable，实际 %d %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "无法连接远程主机确认状态") {
+			t.Fatalf("应区分「无法连接远程主机」，实际：%s", rec.Body.String())
+		}
+	})
+
+	t.Run("refresh says stopped", func(t *testing.T) {
+		backend := &fakeBackend{
+			getFn:                func(context.Context, string) (app.VMView, error) { return remoteVM, nil },
+			refreshRemoteStateFn: func(string) (string, error) { return "stopped", nil },
+		}
+		handler := newTestHandler(t, backend)
+		rec := doRequest(t, handler, http.MethodGet, "/ws/vnc/"+remoteVM.ID, nil, requestOptions{token: testToken})
+		if rec.Code != http.StatusConflict || errorCode(t, rec) != qmerr.CodeVNCUnavailable {
+			t.Fatalf("实测未运行应 409 vnc_unavailable，实际 %d %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "虚拟机未运行或 VNC 未就绪") {
+			t.Fatalf("应使用既有「未运行」文案，实际：%s", rec.Body.String())
+		}
+	})
+}
+
+// TestRemoteSetupInfo pins the remote preparation endpoints: setup-info JSON
+// carries scripts and steps, the script download sets attachment headers and
+// returns the raw bytes, and unknown script names are 404.
+func TestRemoteSetupInfo(t *testing.T) {
+	backend := &fakeBackend{
+		remoteSetupInfoFn: func() app.RemoteSetupInfo {
+			return app.RemoteSetupInfo{
+				PublicKeys: []app.RemotePublicKey{{Path: "/home/u/.ssh/id_ed25519.pub", Content: "ssh-ed25519 AAAA"}},
+				Scripts: []app.RemoteScriptInfo{
+					{Name: "qm_vm_probe.ps1", URL: "/api/remotes/scripts/qm_vm_probe.ps1", Purpose: "探测"},
+					{Name: "qm_vm_op.ps1", URL: "/api/remotes/scripts/qm_vm_op.ps1", Purpose: "操作"},
+				},
+				Steps: []string{"开启 OpenSSH 服务器", "配置公钥"},
+			}
+		},
+		remoteScriptFn: func(name string) ([]byte, bool) {
+			if name == "qm_vm_op.ps1" {
+				return []byte("vmrun -T ws start \"C:/vm/a.vmx\"\n"), true
+			}
+			return nil, false
+		},
+	}
+	handler := newTestHandler(t, backend)
+
+	rec := doRequest(t, handler, http.MethodGet, "/api/remotes/setup-info", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup-info status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var info app.RemoteSetupInfo
+	decodeBody(t, rec, &info)
+	if len(info.Scripts) != 2 || len(info.Steps) == 0 {
+		t.Fatalf("setup-info body = %+v", info)
+	}
+	if info.Scripts[1].URL != "/api/remotes/scripts/qm_vm_op.ps1" {
+		t.Fatalf("script URL = %q", info.Scripts[1].URL)
+	}
+
+	rec = doRequest(t, handler, http.MethodGet, "/api/remotes/scripts/qm_vm_op.ps1", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("script status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="qm_vm_op.ps1"` {
+		t.Fatalf("Content-Disposition = %q", got)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	if !strings.Contains(rec.Body.String(), "vmrun") {
+		t.Fatalf("script body missing vmrun: %q", rec.Body.String())
+	}
+
+	rec = doRequest(t, handler, http.MethodGet, "/api/remotes/scripts/evil.ps1", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown script status = %d, want 404", rec.Code)
+	}
+}
+
+// TestAddDiskNetworkRoutes pins the three sub-resource routes and their body
+// decoding / index parsing.
+func TestAddDiskNetworkRoutes(t *testing.T) {
+	var gotDisk app.AddDiskRequest
+	var gotNet app.AddNetworkRequest
+	var gotIndex = -1
+	var gotID string
+	backend := &fakeBackend{
+		addDiskFn: func(_ context.Context, id string, req app.AddDiskRequest) (app.VMView, error) {
+			gotID, gotDisk = id, req
+			return app.VMView{ID: id}, nil
+		},
+		addNetworkFn: func(_ context.Context, id string, req app.AddNetworkRequest) (app.VMView, error) {
+			gotID, gotNet = id, req
+			return app.VMView{ID: id}, nil
+		},
+		removeNetFn: func(_ context.Context, id string, index int) (app.VMView, error) {
+			gotID, gotIndex = id, index
+			return app.VMView{ID: id}, nil
+		},
+	}
+	handler := newTestHandler(t, backend)
+
+	rec := doRequest(t, handler, http.MethodPost, "/api/vms/abc/disks",
+		[]byte(`{"size_gb":10,"interface":"nvme"}`), requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("add disk status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotID != "abc" || gotDisk.SizeGB != 10 || gotDisk.Interface != "nvme" {
+		t.Fatalf("add disk got id=%q req=%+v", gotID, gotDisk)
+	}
+
+	rec = doRequest(t, handler, http.MethodPost, "/api/vms/abc/networks",
+		[]byte(`{"mode":"bridged"}`), requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("add network status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotNet.Mode != "bridged" {
+		t.Fatalf("add network req = %+v", gotNet)
+	}
+
+	rec = doRequest(t, handler, http.MethodDelete, "/api/vms/abc/networks/2", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("remove network status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotIndex != 2 {
+		t.Fatalf("remove index = %d, want 2", gotIndex)
+	}
+
+	rec = doRequest(t, handler, http.MethodDelete, "/api/vms/abc/networks/abc", nil, requestOptions{token: testToken})
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid_argument" {
+		t.Fatalf("bad index status = %d body=%s", rec.Code, rec.Body.String())
 	}
 }

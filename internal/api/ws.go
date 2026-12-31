@@ -58,6 +58,21 @@ func (s *Server) handleVNCWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	// A remote VM's stored state is only as fresh as the last sync or power
+	// op: a VM powered on by hand on the Win host would be bounced by the
+	// stale cache below, so re-measure before the gate. On SSH failure the
+	// message must read differently from the plain "not running" refusal.
+	if vm.Remote != nil {
+		state, err := s.backend.RefreshRemoteState(id)
+		if err != nil {
+			s.logger.Warn("remote state refresh failed", "vm", id, "err", err)
+			writeError(w, qmerr.New(qmerr.CodeVNCUnavailable, 409,
+				"无法连接远程主机确认状态，请检查 Win 机器是否开机、SSH 是否可达").
+				WithDetail("id", id))
+			return
+		}
+		vm.State = state
+	}
 	if vm.State != "running" || vm.Display.VNCPort <= 0 {
 		writeError(w, qmerr.New(qmerr.CodeVNCUnavailable, 409, "虚拟机未运行或 VNC 未就绪").
 			WithDetail("id", id).
@@ -65,6 +80,11 @@ func (s *Server) handleVNCWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := vncTarget(vm.Display.BindHost, vm.Display.VNCPort)
+	if vm.Remote != nil && vm.Remote.VNCEnabled && vm.Remote.VNCPort > 0 {
+		// Remote VMs expose their own vmx-configured VNC listener; proxy straight
+		// to remote_host:vnc_port instead of any local bind address.
+		target = vncTarget(vm.Remote.Host, vm.Remote.VNCPort)
+	}
 	dialer := net.Dialer{Timeout: vncDialTimeout}
 	conn, err := dialer.DialContext(r.Context(), "tcp", target)
 	if err != nil {

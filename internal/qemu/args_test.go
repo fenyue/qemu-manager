@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -892,4 +893,142 @@ func TestBuildPlanManagedShareDir(t *testing.T) {
 	if idx := indexOf(plan.Argv, "-L"); idx < indexOf(plan.Argv, "-machine") {
 		t.Fatalf("-L must follow -machine: %v", plan.Argv)
 	}
+}
+
+// TestMultiNIC pins the multi-NIC argv contract: netdev ids increment
+// net0/net1, extras never carry hostfwd, at most one bridged NIC is allowed
+// and the socket_vmnet_client prefix is prepended exactly once.
+func TestMultiNIC(t *testing.T) {
+	bridgeCfg := func(t *testing.T) (config.Config, string, string) {
+		t.Helper()
+		cfg := testConfig(t)
+		dir := t.TempDir()
+		cfg.SocketVMNetClient = writeTestFile(t, filepath.Join(dir, "socket_vmnet_client"), "#!/bin/sh\n")
+		cfg.SocketVMNetSocket = filepath.Join(dir, "socket_vmnet.bridged.en0")
+		if err := os.WriteFile(cfg.SocketVMNetSocket, nil, 0o600); err != nil {
+			t.Fatalf("write socket: %v", err)
+		}
+		return cfg, cfg.SocketVMNetClient, cfg.SocketVMNetSocket
+	}
+
+	t.Run("primary user plus extra user", func(t *testing.T) {
+		cfg := testConfig(t)
+		vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+		vm.ExtraNetworks = []store.Network{{
+			Mode: "user", Hardware: "virtio-net-pci", MAC: "52:54:00:11:22:33",
+			HostFwd: []store.HostFwd{{Protocol: "tcp", HostAddress: "127.0.0.1", HostPort: 2201, GuestPort: 80}},
+		}}
+		plan, err := BuildPlan(cfg, vm)
+		if err != nil {
+			t.Fatalf("build plan: %v", err)
+		}
+		if !containsArg(plan.Argv, "virtio-net-pci,mac=FA:53:03:42:91:CF,netdev=net0") {
+			t.Fatalf("missing primary device: %v", plan.Argv)
+		}
+		if !containsArg(plan.Argv, "virtio-net-pci,mac=52:54:00:11:22:33,netdev=net1") {
+			t.Fatalf("missing extra device: %v", plan.Argv)
+		}
+		if !containsArg(plan.Argv, "user,id=net0,hostfwd=tcp:127.0.0.1:2200-:22") {
+			t.Fatalf("missing primary netdev: %v", plan.Argv)
+		}
+		if !containsArg(plan.Argv, "user,id=net1") {
+			t.Fatalf("missing extra netdev: %v", plan.Argv)
+		}
+		for _, a := range plan.Argv {
+			if strings.Contains(a, "net1") && strings.Contains(a, "hostfwd") {
+				t.Fatalf("extra NIC must not carry hostfwd: %q", a)
+			}
+		}
+	})
+
+	t.Run("extra bridged uses socket_vmnet_client", func(t *testing.T) {
+		if runtime.GOOS != "darwin" {
+			t.Skip("bridged mode is darwin-only")
+		}
+		cfg, client, socket := bridgeCfg(t)
+		vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+		vm.ExtraNetworks = []store.Network{{
+			Mode: "bridged", Hardware: "virtio-net-pci", MAC: "52:54:00:11:22:33", Bridge: "en0",
+		}}
+		plan, err := BuildPlan(cfg, vm)
+		if err != nil {
+			t.Fatalf("build plan: %v", err)
+		}
+		if len(plan.Argv) < 2 || plan.Argv[0] != client || plan.Argv[1] != socket {
+			t.Fatalf("argv must start with client + socket: %v", plan.Argv)
+		}
+		if !containsArg(plan.Argv, "socket,id=net1,fd=3") {
+			t.Fatalf("missing bridged netdev on net1: %v", plan.Argv)
+		}
+		if !containsArg(plan.Argv, "virtio-net-pci,mac=52:54:00:11:22:33,netdev=net1") {
+			t.Fatalf("missing bridged device: %v", plan.Argv)
+		}
+		if !containsArg(plan.Argv, "user,id=net0,hostfwd=tcp:127.0.0.1:2200-:22") {
+			t.Fatalf("primary user netdev lost: %v", plan.Argv)
+		}
+		foundWarning := false
+		for _, w := range plan.Warnings {
+			if strings.Contains(w, "桥接模式") {
+				foundWarning = true
+			}
+		}
+		if !foundWarning {
+			t.Fatalf("bridged warning missing: %v", plan.Warnings)
+		}
+	})
+
+	t.Run("extra bridged alone", func(t *testing.T) {
+		if runtime.GOOS != "darwin" {
+			t.Skip("bridged mode is darwin-only")
+		}
+		cfg, client, socket := bridgeCfg(t)
+		vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+		vm.Network = nil
+		vm.ExtraNetworks = []store.Network{{
+			Mode: "bridged", Hardware: "virtio-net-pci", MAC: "52:54:00:11:22:33", Bridge: "en0",
+		}}
+		plan, err := BuildPlan(cfg, vm)
+		if err != nil {
+			t.Fatalf("build plan: %v", err)
+		}
+		if len(plan.Argv) < 2 || plan.Argv[0] != client || plan.Argv[1] != socket {
+			t.Fatalf("argv must start with client + socket: %v", plan.Argv)
+		}
+		if !containsArg(plan.Argv, "socket,id=net0,fd=3") {
+			t.Fatalf("missing bridged netdev on net0: %v", plan.Argv)
+		}
+	})
+
+	t.Run("two bridged rejected", func(t *testing.T) {
+		cfg, _, _ := bridgeCfg(t)
+		vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+		vm.Network.Mode = "bridged"
+		vm.Network.Bridge = "en0"
+		vm.Network.HostFwd = nil
+		vm.ExtraNetworks = []store.Network{{
+			Mode: "bridged", Hardware: "virtio-net-pci", MAC: "52:54:00:11:22:33", Bridge: "en0",
+		}}
+		_, err := BuildPlan(cfg, vm)
+		if !qmerr.IsCode(err, "invalid_argument") {
+			t.Fatalf("err = %v, want invalid_argument", err)
+		}
+		if !strings.Contains(err.Error(), "socket_vmnet") {
+			t.Fatalf("error must mention socket_vmnet limit: %v", err)
+		}
+	})
+
+	t.Run("duplicate MAC rejected", func(t *testing.T) {
+		cfg := testConfig(t)
+		vm := testVM(t, cfg, []store.Disk{diskFile(t, "disk.qcow2", "qcow2", "virtio", 0)})
+		vm.ExtraNetworks = []store.Network{{
+			Mode: "user", Hardware: "virtio-net-pci", MAC: strings.ToLower(vm.Network.MAC),
+		}}
+		_, err := BuildPlan(cfg, vm)
+		if !qmerr.IsCode(err, "invalid_argument") {
+			t.Fatalf("err = %v, want invalid_argument", err)
+		}
+		if !strings.Contains(err.Error(), "重复") {
+			t.Fatalf("error must explain duplicate MAC: %v", err)
+		}
+	})
 }

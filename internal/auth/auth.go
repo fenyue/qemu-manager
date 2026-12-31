@@ -23,7 +23,10 @@ import (
 
 const (
 	// CookieName is the session cookie name shared with the HTTP layer.
-	CookieName = "qm_session"
+	// Versioned suffix: browsers refuse to let a plain-HTTP response overwrite
+	// an existing Secure cookie of the same name, which would leave users who
+	// logged in over the old HTTPS build stuck in a login loop.
+	CookieName = "qm_session_v2"
 
 	// DefaultUsername and DefaultPassword are the first-run credentials chosen
 	// by the user. SetPassword replaces the password but keeps the username.

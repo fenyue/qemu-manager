@@ -14,9 +14,10 @@ import (
 type Source string
 
 const (
-	SourceUTM      Source = "utm"
-	SourceNew      Source = "new"
-	SourcePortable Source = "portable"
+	SourceUTM          Source = "utm"
+	SourceNew          Source = "new"
+	SourcePortable     Source = "portable"
+	SourceVMwareRemote Source = "vmware-remote"
 )
 
 // Firmware selects the boot path.
@@ -120,18 +121,49 @@ type Overrides struct {
 	ExtraArgs   *[]string  `json:"extra_args,omitempty"`
 }
 
+// RemoteInfo describes a VMware VM that lives on a remote Windows host and is
+// driven over SSH. It is only set when Source == vmware-remote; such records
+// keep Disks empty and never own a local QEMU process.
+type RemoteInfo struct {
+	Host        string `json:"host"`
+	Port        int    `json:"port,omitempty"` // SSH port; 0 means the default 22
+	User        string `json:"user"`
+	VMXPath     string `json:"vmx_path"`
+	DisplayName string `json:"display_name,omitempty"`
+	GuestOS     string `json:"guest_os,omitempty"`
+	VNCPort     int    `json:"vnc_port,omitempty"`
+	VNCEnabled  bool   `json:"vnc_enabled"`
+	LastRunning bool   `json:"last_running"`
+	LastSyncAt  string `json:"last_sync_at,omitempty"` // RFC3339, UTC
+	// Disk usage measured by the remote probe: used bytes over every *.vmdk in
+	// the vmx directory, total capacity from the descriptor's RW sector count,
+	// and the number of disks referenced by the vmx.
+	DiskUsedBytes  int64 `json:"disk_used_bytes,omitempty"`
+	DiskTotalBytes int64 `json:"disk_total_bytes,omitempty"`
+	DiskCount      int   `json:"disk_count,omitempty"`
+}
+
+// SSHPort returns the configured SSH port, defaulting to 22 when unset.
+func (r *RemoteInfo) SSHPort() int {
+	if r == nil || r.Port <= 0 {
+		return 22
+	}
+	return r.Port
+}
+
 // VM is the persisted record. Effective fields are stored directly; Overrides
 // only tracks which values the user changed.
 type VM struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	Source          Source     `json:"source"`
-	UTMPath         string     `json:"utm_path,omitempty"`
-	UTMUUID         string     `json:"utm_uuid,omitempty"`
-	PortablePath    string     `json:"portable_path,omitempty"`
-	Profile         string     `json:"profile,omitempty"`
-	UTMConfigSHA256 string     `json:"utm_config_sha256,omitempty"`
-	ImportedAt      *time.Time `json:"imported_at,omitempty"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	Source          Source      `json:"source"`
+	UTMPath         string      `json:"utm_path,omitempty"`
+	UTMUUID         string      `json:"utm_uuid,omitempty"`
+	PortablePath    string      `json:"portable_path,omitempty"`
+	Remote          *RemoteInfo `json:"remote,omitempty"`
+	Profile         string      `json:"profile,omitempty"`
+	UTMConfigSHA256 string      `json:"utm_config_sha256,omitempty"`
+	ImportedAt      *time.Time  `json:"imported_at,omitempty"`
 
 	MemoryMB       int    `json:"memory_mb"`
 	CPUs           int    `json:"cpus"`
@@ -146,11 +178,15 @@ type VM struct {
 	InitrdPath    string   `json:"initrd_path,omitempty"`
 	KernelCmdline string   `json:"kernel_cmdline,omitempty"`
 
-	Disks   []Disk    `json:"disks"`
-	Network *Network  `json:"network,omitempty"`
-	Display Display   `json:"display"`
-	Input   InputMode `json:"input"`
-	Serial  []Serial  `json:"serial,omitempty"`
+	Disks   []Disk   `json:"disks"`
+	Network *Network `json:"network,omitempty"`
+	// ExtraNetworks holds additional NICs beyond the primary Network. The
+	// primary NIC keeps its SSH/hostfwd semantics; extras are user or bridged
+	// only and never carry port forwards.
+	ExtraNetworks []Network `json:"extra_networks,omitempty"`
+	Display       Display   `json:"display"`
+	Input         InputMode `json:"input"`
+	Serial        []Serial  `json:"serial,omitempty"`
 
 	RTCLocalTime bool `json:"rtc_local_time"`
 	RNG          bool `json:"rng"`
@@ -165,7 +201,10 @@ type VM struct {
 
 	Overrides Overrides `json:"overrides"`
 
-	Notes             []string `json:"notes,omitempty"`
+	Notes []string `json:"notes,omitempty"`
+	// Group is the user-assigned sidebar group label; empty means ungrouped.
+	// Manager-owned, never derived from UTM/remote metadata.
+	Group             string   `json:"group,omitempty"`
 	StartBlocked      bool     `json:"start_blocked"`
 	StartBlockReasons []string `json:"start_block_reasons,omitempty"`
 
@@ -224,6 +263,10 @@ func cloneVM(v *VM) *VM {
 		return nil
 	}
 	c := *v
+	if v.Remote != nil {
+		r := *v.Remote
+		c.Remote = &r
+	}
 	c.Disks = append([]Disk(nil), v.Disks...)
 	c.Serial = append([]Serial(nil), v.Serial...)
 	c.ExtraArgs = append([]string(nil), v.ExtraArgs...)
@@ -237,6 +280,18 @@ func cloneVM(v *VM) *VM {
 			n.LANAccess = &flag
 		}
 		c.Network = &n
+	}
+	if len(v.ExtraNetworks) > 0 {
+		c.ExtraNetworks = make([]Network, len(v.ExtraNetworks))
+		for i := range v.ExtraNetworks {
+			n := v.ExtraNetworks[i]
+			n.HostFwd = append([]HostFwd(nil), n.HostFwd...)
+			if n.LANAccess != nil {
+				flag := *n.LANAccess
+				n.LANAccess = &flag
+			}
+			c.ExtraNetworks[i] = n
+		}
 	}
 	if v.ImportedAt != nil {
 		t := *v.ImportedAt

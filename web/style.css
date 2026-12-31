@@ -10,6 +10,19 @@
   --danger: #dc2626;
   --ok: #16a34a;
   --warn: #d97706;
+  --remote: #0f766e;
+  /* 详情页数据类别配色（亮色主题）：两两互不相同且在白底上对比足够。 */
+  --c-cpu: #2563eb;
+  --c-mem: #7c3aed;
+  --c-disk: #b45309;
+  --c-net: #0f766e;
+  --c-port: #c2410c;
+  --c-note: #4b5563;
+  --c-ok: #15803d;
+  --c-warn: #d97706;
+  --c-err: #b91c1c;
+  --c-blocked: #9d174d;
+  --c-stopped: #64748b;
   --shadow: 0 10px 30px rgba(20, 30, 50, 0.12);
   --radius: 10px;
   --mono: "SFMono-Regular", Menlo, Monaco, "Cascadia Mono", monospace;
@@ -27,6 +40,19 @@ html[data-theme="dark"] {
   --danger: #f87171;
   --ok: #4ade80;
   --warn: #fbbf24;
+  --remote: #2dd4bf;
+  /* 详情页数据类别配色（暗色主题）：同一色系调亮，两两互不相同且可读。 */
+  --c-cpu: #7ab0ff;
+  --c-mem: #c4a5ff;
+  --c-disk: #fbbf24;
+  --c-net: #2dd4bf;
+  --c-port: #fdba74;
+  --c-note: #b6c2cf;
+  --c-ok: #4ade80;
+  --c-warn: #f59e0b;
+  --c-err: #f87171;
+  --c-blocked: #f472b6;
+  --c-stopped: #94a3b8;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 
@@ -43,6 +69,19 @@ html[data-theme="dark"] {
     --danger: #f87171;
     --ok: #4ade80;
     --warn: #fbbf24;
+    --remote: #2dd4bf;
+    /* 详情页数据类别配色（跟随系统暗色主题）：与 html[data-theme="dark"] 保持一致。 */
+    --c-cpu: #7ab0ff;
+    --c-mem: #c4a5ff;
+    --c-disk: #fbbf24;
+    --c-net: #2dd4bf;
+    --c-port: #fdba74;
+    --c-note: #b6c2cf;
+    --c-ok: #4ade80;
+    --c-warn: #f59e0b;
+    --c-err: #f87171;
+    --c-blocked: #f472b6;
+    --c-stopped: #94a3b8;
     --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   }
 }
@@ -197,7 +236,9 @@ textarea {
 }
 
 .sidebar {
-  flex: 0 0 320px;
+  flex: 0 0 var(--sidebar-width, 320px);
+  /* flex 子项默认 min-width:auto，会被列表内容撑宽导致拖拽调窄失效。 */
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -205,15 +246,61 @@ textarea {
   border-right: 1px solid var(--border);
 }
 
+/* 侧栏与详情之间的拖拽分隔条：6px 热区，默认只有一条透明细线，悬停/拖动高亮。 */
+.splitter {
+  flex: 0 0 6px;
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+
+.splitter::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+}
+
+.splitter:hover::before,
+.splitter:focus-visible::before,
+body.sidebar-resizing .splitter::before {
+  background: var(--accent);
+}
+
+.splitter:focus-visible {
+  outline: none;
+}
+
+/* 拖动期间禁止选中文本，光标在整页保持左右拖动样式（即使指针移出分隔条）。 */
+body.sidebar-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
 .sidebar-toolbar {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   padding: 12px;
   border-bottom: 1px solid var(--border);
 }
 
 .sidebar-toolbar input {
-  flex: 1 1 auto;
+  flex: 1 1 140px;
+  /* min-width:0 让搜索框可以被按钮挤窄，而不是把整排顶出工具栏。 */
+  min-width: 0;
+}
+
+/* 「同步 VMware」文字较长且不允许压缩换行。 */
+#btn-remote-sync,
+#btn-groups {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .vm-list {
@@ -222,6 +309,58 @@ textarea {
   padding: 6px;
   overflow-y: auto;
   flex: 1 1 auto;
+}
+
+/* 分组渲染：组头是可点击的折叠按钮，沿用列表项的圆角与悬停底色。 */
+.group-header-row {
+  list-style: none;
+}
+
+.group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 10px;
+  margin-top: 4px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.group-header:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.group-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.group-arrow {
+  flex: 0 0 auto;
+  width: 12px;
+  text-align: center;
+}
+
+.group-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.group-count {
+  flex: 0 0 auto;
+  font-weight: 400;
 }
 
 .vm-item {
@@ -289,6 +428,12 @@ textarea {
 .vm-flag.unknown {
   color: var(--muted);
   border-color: var(--border);
+}
+
+/* 远程 VMware 徽标：青绿色，与外部占用（黄）、连接数（蓝）区分。 */
+.vm-flag.remote {
+  color: var(--remote);
+  border-color: color-mix(in srgb, var(--remote) 45%, var(--border));
 }
 
 .vm-meta {
@@ -435,30 +580,34 @@ textarea {
 }
 
 .status-pill.running {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
-  background: color-mix(in srgb, var(--ok) 9%, transparent);
+  color: var(--c-ok);
+  border-color: color-mix(in srgb, var(--c-ok) 45%, var(--border));
+  background: color-mix(in srgb, var(--c-ok) 9%, transparent);
 }
 
 .status-pill.starting,
 .status-pill.stopping {
-  color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  color: var(--c-warn);
+  border-color: color-mix(in srgb, var(--c-warn) 45%, var(--border));
 }
 
 .status-pill.error {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  color: var(--c-err);
+  border-color: color-mix(in srgb, var(--c-err) 45%, var(--border));
 }
 
 .status-pill.external {
-  color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  color: var(--c-warn);
+  border-color: color-mix(in srgb, var(--c-warn) 45%, var(--border));
 }
 
 .status-pill.blocked {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  color: var(--c-blocked);
+  border-color: color-mix(in srgb, var(--c-blocked) 45%, var(--border));
+}
+
+.status-pill.stopped {
+  color: var(--c-stopped);
 }
 
 /* 页头操作区：跟在标题下方、左对齐、可换行；主操作由 start/stop 二选一。 */
@@ -489,9 +638,9 @@ button.primary:hover:not(:disabled) {
 }
 
 .warning-item {
-  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
-  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border));
-  border-left: 3px solid var(--warn);
+  background: color-mix(in srgb, var(--c-warn) 12%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--c-warn) 35%, var(--border));
+  border-left: 3px solid var(--c-warn);
   color: var(--text);
   border-radius: 8px;
   padding: 7px 10px;
@@ -501,7 +650,7 @@ button.primary:hover:not(:disabled) {
 
 .warning-item::before {
   content: "! ";
-  color: var(--warn);
+  color: var(--c-warn);
   font-weight: 700;
 }
 
@@ -586,6 +735,103 @@ button.primary:hover:not(:disabled) {
   font-family: var(--mono);
 }
 
+/* 详情页数据类别颜色：只用主题变量，亮/暗主题各一套值。 */
+.val-cpu {
+  color: var(--c-cpu);
+}
+
+.val-mem {
+  color: var(--c-mem);
+}
+
+.val-disk {
+  color: var(--c-disk);
+}
+
+.val-net {
+  color: var(--c-net);
+}
+
+.val-port {
+  color: var(--c-port);
+}
+
+.val-note {
+  color: var(--c-note);
+}
+
+.val-ok {
+  color: var(--c-ok);
+}
+
+.val-warn {
+  color: var(--c-warn);
+}
+
+.val-err {
+  color: var(--c-err);
+}
+
+/* 卡片标题左侧小色点：只用颜色区分类别，不改动四格布局与 DOM 结构。 */
+.card-label::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  vertical-align: middle;
+}
+
+.chart-card .card-label::before,
+.card-hardware .card-label::before {
+  background: var(--c-cpu);
+}
+
+.card-network .card-label::before,
+.card-remote .card-label::before {
+  background: var(--c-net);
+}
+
+.card-notes .card-label::before {
+  background: var(--c-note);
+}
+
+/* 详情网络卡：额外网卡列表。 */
+.extra-nets {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.extra-nets-title {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.extra-net-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.extra-net-index {
+  flex: 0 0 52px;
+  color: var(--muted);
+}
+
+.extra-net-mac {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
 .notes-line {
   font-size: 13px;
   white-space: pre-wrap;
@@ -610,9 +856,14 @@ button.primary:hover:not(:disabled) {
   grid-column: span 3;
 }
 
+/* 远程 VMware 虚拟机详情页只有这一张信息卡，独占整行。 */
+.card-remote {
+  grid-column: span 6;
+}
+
 /* 端口改动尚未被新进程采用时的红字提示。 */
 .conn-warn {
-  color: var(--danger);
+  color: var(--c-err);
   font-size: 13px;
   font-weight: 600;
   margin-top: 8px;
@@ -679,7 +930,7 @@ button.primary:hover:not(:disabled) {
 
 /* QMP 缺失时磁盘读写无法采样，用警示色说明原因，避免被当成没负载。 */
 .chart-warn {
-  color: var(--warn);
+  color: var(--c-warn);
 }
 
 /* 窄屏：图例允许整项换行，单项内数值不折行，避免溢出卡片。 */
@@ -1092,6 +1343,171 @@ input.conn-value {
   gap: 10px;
 }
 
+/* 分组管理弹窗：每台虚拟机一格（名称 + 分组输入），列表过高时自己滚动。 */
+.groups-vm-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px 14px;
+  max-height: min(52vh, 460px);
+  overflow-y: auto;
+  padding-right: 4px;
+  margin-bottom: 4px;
+}
+
+.groups-vm-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.groups-vm-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.groups-vm-row input {
+  width: 100%;
+  color: var(--text);
+  font-size: 14px;
+}
+
+/* 设置弹窗里的新增区块（新增硬盘 / 额外网卡）。 */
+.add-section {
+  border-top: 1px solid var(--border);
+  margin-top: 16px;
+  padding-top: 12px;
+}
+
+.add-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.net-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.net-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--panel-2);
+}
+
+.net-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.net-mode {
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.net-mac {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+/* 远程主机准备信息区块。 */
+.remote-setup {
+  border-top: 1px solid var(--border);
+  margin-top: 14px;
+  padding-top: 12px;
+}
+
+.remote-setup h3 {
+  font-size: 15px;
+  margin: 0 0 8px;
+}
+
+.remote-setup h4 {
+  font-size: 13px;
+  margin: 12px 0 6px;
+  color: var(--muted);
+}
+
+.setup-step-list {
+  margin: 0 0 4px;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.setup-step-list li {
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+
+.setup-keys,
+.setup-scripts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-key,
+.setup-script {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--panel-2);
+}
+
+.setup-key-head,
+.setup-script-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.setup-key-path,
+.setup-script-name {
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.setup-key-content {
+  margin: 0;
+  font: 12.5px/1.45 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 120px;
+  overflow: auto;
+}
+
+.setup-script-purpose {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.setup-script-head a {
+  flex: 0 0 auto;
+  font-size: 13px;
+  color: var(--accent);
+}
+
 .delete-info {
   border: 1px solid var(--border);
   border-radius: 9px;
@@ -1173,7 +1589,8 @@ input.conn-value {
   .chart-card,
   .card-notes,
   .card-hardware,
-  .card-network {
+  .card-network,
+  .card-remote {
     grid-column: auto;
   }
 }
@@ -1188,6 +1605,11 @@ input.conn-value {
     max-height: 38vh;
     border-right: none;
     border-bottom: 1px solid var(--border);
+  }
+
+  /* 窄屏是上下布局，没有左右拖拽的意义。 */
+  .splitter {
+    display: none;
   }
 
   .detail {

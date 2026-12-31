@@ -180,6 +180,15 @@ func (s *Service) applyPatch(ctx context.Context, vm *store.VM, req PatchRequest
 		}
 		vm.Notes = notes
 	}
+	if req.Group != nil {
+		// Group is pure manager-side metadata: trimmed before persisting, so
+		// the stored value matches what the sidebar renders. Empty clears it.
+		group := strings.TrimSpace(*req.Group)
+		if err := store.ValidateGroup(group); err != nil {
+			return err
+		}
+		vm.Group = group
+	}
 	if req.LANAccess != nil {
 		if vm.Network == nil {
 			return qmerr.New("invalid_argument", 400, "该虚拟机没有网卡，无法设置局域网访问").
@@ -382,6 +391,9 @@ func (s *Service) resetUTM(ctx context.Context, vm *store.VM) (VMView, error) {
 	fresh.ImportedAt = vm.ImportedAt
 	fresh.CreatedAt = vm.CreatedAt
 	fresh.Overrides = store.Overrides{}
+	// Group is user-owned manager metadata, not a UTM value; a reset must not
+	// wipe it.
+	fresh.Group = vm.Group
 	fresh.Display.VNCPort = vm.Display.VNCPort
 	// LAN access is a manager-only decision, not a UTM value; keep it across
 	// resets and remember it in Overrides for later resets.
@@ -445,16 +457,17 @@ func patchHasFields(req PatchRequest) bool {
 		req.SSHForward != nil || req.SSHHostPort != nil || req.XRes != nil ||
 		req.YRes != nil || req.Input != nil || req.Audio != nil ||
 		req.CDISO != nil || req.ExtraArgs != nil || req.Notes != nil ||
+		req.Group != nil ||
 		req.LANAccess != nil || req.NetworkMode != nil || req.ClearStartBlock
 }
 
-// portOnlyPatch allows the connection-card port editors and the notes editor
-// to work while a VM is running: only recorded values change, the running
-// QEMU keeps its current argv. Ports apply on the next start; notes are pure
-// manager-side metadata and never reach the QEMU command line. Every other
-// field keeps the stopped-only rule.
+// portOnlyPatch allows the connection-card port editors, the notes editor and
+// the group editor to work while a VM is running: only recorded values change,
+// the running QEMU keeps its current argv. Ports apply on the next start;
+// notes and group are pure manager-side metadata and never reach the QEMU
+// command line. Every other field keeps the stopped-only rule.
 func portOnlyPatch(req PatchRequest) bool {
-	if req.VNCPort == nil && req.SSHHostPort == nil && req.Notes == nil {
+	if req.VNCPort == nil && req.SSHHostPort == nil && req.Notes == nil && req.Group == nil {
 		return false
 	}
 	return req.Name == nil && req.MemoryMB == nil && req.CPUs == nil &&

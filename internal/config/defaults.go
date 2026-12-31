@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // platformDefaults builds the portable layout described in README: the binary,
@@ -54,7 +55,11 @@ func platformDefaults() (Config, error) {
 	case "darwin":
 		cfg.StateDir = filepath.Join(home, "Library", "Application Support", "QemuManager")
 		cfg.VMsDir = "/Volumes/data/qemu-manager/vms"
-		cfg.UTMRoot = defaultUTMRoot(home)
+		// UTMRoot 给一个不探测的直装版默认路径；Load 在确认用户未显式配置
+		// utm_root 后才做默认目录探测（探测会读 App Store 版 UTM 的容器目录
+		// ~/Library/Containers/com.utmapp.UTM，每次启动触发 macOS「访问其他
+		// App 的数据」授权弹窗）。
+		cfg.UTMRoot = filepath.Join(home, "Virtual Machines.localized")
 		cfg.ISODirs = []string{
 			"/Volumes/data/isos",
 			"/Volumes/data/utm",
@@ -234,14 +239,17 @@ func isRegular(path string) bool {
 }
 
 // defaultUTMRoot prefers a UTM directory that actually contains a .utm bundle;
-// an empty App Store container must not hide the direct-download location. If
-// none has bundles, the first existing directory (or the App Store path) is the
-// fallback so a fresh machine gets a concrete default and a readable warning.
+// an empty App Store container must not hide the direct-download location. The
+// App Store container is probed last: reading another app's container triggers
+// the macOS TCC "access other app's data" prompt, so direct-download locations
+// are checked first and a machine without them never touches the container.
+// If none has bundles, the first existing directory is the fallback so a fresh
+// machine gets a concrete default and a readable warning.
 func defaultUTMRoot(home string) string {
 	candidates := []string{
-		filepath.Join(home, "Library", "Containers", "com.utmapp.UTM", "Data", "Documents"),
 		filepath.Join(home, "Virtual Machines.localized"),
 		"/Volumes/data/utm",
+		filepath.Join(home, "Library", "Containers", "com.utmapp.UTM", "Data", "Documents"),
 	}
 	for _, dir := range candidates {
 		if hasUTMBundle(dir) {
@@ -255,17 +263,35 @@ func defaultUTMRoot(home string) string {
 }
 
 // hasUTMBundle reports whether dir directly contains a *.utm directory.
+// 读取包裹超时旁路：TCC 保护的目录（如 App Store 版 UTM 的容器 Documents）
+// 在无人值守的 launchd 环境下触发隐私授权弹窗时，os.ReadDir 的 open 会无限
+// 挂起——超时视为无 bundle，放行启动。挂住的 goroutine 停留在内核 syscall，
+// 属启动期一次性现象，随进程退出回收。
+// 实测触发场景（2026-12-24）：换了未按固定证书签名的二进制后由 launchd 拉起；
+// 按固定证书签名时同一路径长期正常。代价：ReadDir 超过 2 秒即判为无 bundle，
+// 走回退默认目录。
 func hasUTMBundle(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	type utmScan struct{ found bool }
+	ch := make(chan utmScan, 1)
+	go func() {
+		found := false
+		entries, err := os.ReadDir(dir)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() && strings.HasSuffix(entry.Name(), ".utm") {
+					found = true
+					break
+				}
+			}
+		}
+		ch <- utmScan{found: found}
+	}()
+	select {
+	case r := <-ch:
+		return r.found
+	case <-time.After(2 * time.Second):
 		return false
 	}
-	for _, entry := range entries {
-		if entry.IsDir() && strings.HasSuffix(entry.Name(), ".utm") {
-			return true
-		}
-	}
-	return false
 }
 
 func firstDir(candidates ...string) string {

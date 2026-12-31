@@ -383,13 +383,22 @@ func (s *Service) resolveScanRoot(root string) (string, bool, error) {
 }
 
 func (s *Service) uniqueName(base string) string {
+	return s.uniqueNameExcept(base, "")
+}
+
+// uniqueNameExcept is uniqueName but ignores the name given in except when
+// collecting taken names — the caller may be replacing a record's own current
+// name, which must not force the result onto the next suffix.
+func (s *Service) uniqueNameExcept(base, except string) string {
 	base = strings.TrimSpace(base)
 	if base == "" {
 		base = "imported"
 	}
 	taken := make(map[string]struct{})
 	for _, vm := range s.store.List() {
-		taken[vm.Name] = struct{}{}
+		if vm.Name != except {
+			taken[vm.Name] = struct{}{}
+		}
 	}
 	if _, exists := taken[base]; !exists {
 		return truncateName(base)

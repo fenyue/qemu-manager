@@ -36,6 +36,12 @@ type isosResponse struct {
 	ISOs []app.ISO `json:"isos"`
 }
 
+// remotesResponse wraps the remote host configuration so clients can tell
+// "unconfigured" (remote: null) apart from a configured object's fields.
+type remotesResponse struct {
+	Remote *app.RemoteConfig `json:"remote"`
+}
+
 type timeoutRequest struct {
 	TimeoutS int `json:"timeout_s"`
 }
@@ -151,6 +157,49 @@ func (s *Server) handlePatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vm, err := s.backend.Patch(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, vm)
+}
+
+func (s *Server) handleAddDisk(w http.ResponseWriter, r *http.Request) {
+	var req app.AddDiskRequest
+	if err := decodeJSON(w, r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	vm, err := s.backend.AddDisk(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, vm)
+}
+
+func (s *Server) handleAddNetwork(w http.ResponseWriter, r *http.Request) {
+	var req app.AddNetworkRequest
+	if err := decodeJSON(w, r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	vm, err := s.backend.AddNetwork(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, vm)
+}
+
+func (s *Server) handleRemoveNetwork(w http.ResponseWriter, r *http.Request) {
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || index < 0 {
+		writeError(w, qmerr.New("invalid_argument", 400, "网卡序号必须是非负整数").
+			WithDetail("field", "index"))
+		return
+	}
+	vm, err := s.backend.RemoveNetwork(r.Context(), r.PathValue("id"), index)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -367,6 +416,86 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 		profiles = []app.ProfileInfo{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles})
+}
+
+// handleRemoteGet returns {"remote": <config|null>}; null means the host is
+// unset (the frontend keys on the wrapper field, not the bare config).
+func (s *Server) handleRemoteGet(w http.ResponseWriter, r *http.Request) {
+	cfg := s.backend.RemoteConfig()
+	resp := remotesResponse{}
+	if strings.TrimSpace(cfg.Host) != "" {
+		resp.Remote = &cfg
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleRemotePut validates and persists {host,port,user} to remotes.json.
+func (s *Server) handleRemotePut(w http.ResponseWriter, r *http.Request) {
+	var req app.RemoteConfigRequest
+	if err := decodeJSON(w, r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	cfg, err := s.backend.RemoteSetConfig(req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+// handleRemoteSetupInfo returns the local public key candidates, helper script
+// list and preparation steps for the remote Windows host.
+func (s *Server) handleRemoteSetupInfo(w http.ResponseWriter, r *http.Request) {
+	info := s.backend.RemoteSetupInfo()
+	if info.PublicKeys == nil {
+		info.PublicKeys = []app.RemotePublicKey{}
+	}
+	if info.Scripts == nil {
+		info.Scripts = []app.RemoteScriptInfo{}
+	}
+	if info.Steps == nil {
+		info.Steps = []string{}
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+// handleRemoteScript serves one whitelisted helper script as a download. The
+// backend owns the whitelist so an unknown or traversal name is a plain 404.
+func (s *Server) handleRemoteScript(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	data, ok := s.backend.RemoteScript(name)
+	if !ok {
+		writeError(w, qmerr.New("not_found", 404, "脚本不存在").WithDetail("name", name))
+		return
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(data); err != nil {
+		s.logger.Warn("write remote script failed", "name", name, "error", err)
+	}
+}
+
+// handleRemoteSync triggers one remote catalogue sync and returns its counts.
+func (s *Server) handleRemoteSync(w http.ResponseWriter, r *http.Request) {
+	res, err := s.backend.SyncRemote(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleRemoteRefresh triggers the lightweight refresh used when the page
+// opens; the service throttles repeat calls server-side.
+func (s *Server) handleRemoteRefresh(w http.ResponseWriter, r *http.Request) {
+	res, err := s.backend.RefreshRemote(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func parseTimeout(w http.ResponseWriter, r *http.Request) (time.Duration, error) {

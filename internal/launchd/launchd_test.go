@@ -117,7 +117,6 @@ func TestTemplateMatchesRender(t *testing.T) {
 	cfg := Config{
 		BinPath:  "/Users/example/apps/tools/qemu-manager/bin/qemu-manager",
 		Addr:     "0.0.0.0:8787",
-		TLS:      true,
 		StateDir: "/Users/example/Library/Application Support/QemuManager",
 		UTMRoot:  "/Volumes/data/utm",
 		WorkDir:  DefaultWorkDir,
@@ -155,28 +154,37 @@ func TestValidateForInstallRejectsVolumes(t *testing.T) {
 	}
 }
 
-func TestRenderRequiresTLSForExternal(t *testing.T) {
+func TestRenderExternalWithoutTLS(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Addr = "0.0.0.0:8787"
-	if _, err := Render(cfg); err == nil {
-		t.Fatal("want non-loopback rejection without TLS")
-	}
-	cfg.TLS = true
 	data, err := Render(cfg)
 	if err != nil {
-		t.Fatalf("external TLS render: %v", err)
+		t.Fatalf("external render without TLS: %v", err)
 	}
 	text := string(data)
 	for _, want := range []string{
 		"<string>--listen</string>",
 		"<string>0.0.0.0:8787</string>",
-		"<string>--tls</string>",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("rendered plist missing %q\n%s", want, text)
 		}
 	}
-	// 127.0.0.2 is still loopback and must stay TLS-free.
+	if strings.Contains(text, "<string>--tls") {
+		t.Fatalf("rendered plist must not contain deprecated --tls args\n%s", text)
+	}
+	// Empty Addr defaults to the external address over plain HTTP.
+	def := testConfig(t)
+	def.Addr = ""
+	data, err = Render(def)
+	if err != nil {
+		t.Fatalf("default render: %v", err)
+	}
+	if !strings.Contains(string(data), "<string>"+DefaultAddr+"</string>") ||
+		strings.Contains(string(data), "<string>--tls") {
+		t.Fatalf("default render must use %s without --tls\n%s", DefaultAddr, data)
+	}
+	// 127.0.0.2 is still loopback and renders as before.
 	loop := testConfig(t)
 	loop.Addr = "127.0.0.2:8787"
 	if _, err := Render(loop); err != nil {

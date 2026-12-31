@@ -188,6 +188,18 @@ func cloneVM(v *store.VM) *store.VM {
 		}
 		c.Network = &n
 	}
+	if len(v.ExtraNetworks) > 0 {
+		c.ExtraNetworks = make([]store.Network, len(v.ExtraNetworks))
+		for i := range v.ExtraNetworks {
+			n := v.ExtraNetworks[i]
+			n.HostFwd = append([]store.HostFwd(nil), n.HostFwd...)
+			if n.LANAccess != nil {
+				flag := *n.LANAccess
+				n.LANAccess = &flag
+			}
+			c.ExtraNetworks[i] = n
+		}
+	}
 	if v.ImportedAt != nil {
 		t := *v.ImportedAt
 		c.ImportedAt = &t

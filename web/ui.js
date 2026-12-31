@@ -51,6 +51,47 @@ export function formatBytes(n) {
   return `${value.toFixed(digits)} ${units[unit]}`;
 }
 
+// 本地磁盘已用/总容量片段：已用或总容量为 0 时省略对应部分，两者皆无返回空串。
+export function diskUsageText(used, total) {
+  const hasUsed = Number.isFinite(used) && used > 0;
+  const hasTotal = Number.isFinite(total) && total > 0;
+  if (hasUsed && hasTotal) return `已用 ${formatBytes(used)} / 共 ${formatBytes(total)}`;
+  if (hasTotal) return `共 ${formatBytes(total)}`;
+  if (hasUsed) return `已用 ${formatBytes(used)}`;
+  return "";
+}
+
+// 远程 VM 磁盘行：缺磁盘数据（块数与已用都为 0）显示破折号。
+export function remoteDiskText(count, used, total) {
+  const n = Number.isFinite(count) ? count : 0;
+  const u = Number.isFinite(used) ? used : 0;
+  const t = Number.isFinite(total) ? total : 0;
+  if (n <= 0 && u <= 0) return "—";
+  const text = `${n} 块 · 已用 ${formatBytes(u)}`;
+  return t > 0 ? `${text} / 共 ${formatBytes(t)}` : text;
+}
+
+// 远程刷新节流器：同一时刻只发一次请求，失败静默返回 false。
+export function createRemoteRefresher(refreshFn, reloadFn, nowFn = Date.now) {
+  let lastAt = -Infinity;
+  return async (minIntervalMs = 0) => {
+    const now = nowFn();
+    if (now - lastAt < minIntervalMs) return false;
+    lastAt = now;
+    try {
+      await refreshFn();
+    } catch {
+      return false;
+    }
+    try {
+      await reloadFn();
+    } catch {
+      return false;
+    }
+    return true;
+  };
+}
+
 export function formatUptime(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return "—";
   const total = Math.floor(seconds);

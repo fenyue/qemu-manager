@@ -28,11 +28,12 @@ type PortAllocator interface {
 
 // Service implements the app side of design.md §2.1.
 type Service struct {
-	cfg   config.Config
-	store *store.Store
-	mgr   qemu.Controller
-	log   *slog.Logger
-	alloc PortAllocator
+	cfg    config.Config
+	store  *store.Store
+	mgr    qemu.Controller
+	log    *slog.Logger
+	alloc  PortAllocator
+	remote *RemoteManager
 
 	started time.Time
 	now     func() time.Time
@@ -64,7 +65,23 @@ type Service struct {
 
 	driftMu    sync.Mutex
 	driftCache map[string]driftVerdict
+
+	// refreshInterval drives RunBackgroundRefresh (default 30 s; tests shorten
+	// it). refreshThrottle bounds RefreshRemote repeat calls (default 5 s; tests
+	// may disable it).
+	refreshInterval time.Duration
+	refreshThrottle time.Duration
+
+	remoteRefreshMu      sync.Mutex
+	lastRemoteRefresh    time.Time
+	lastRemoteRefreshRes RemoteSyncResult
+	lastRemoteRefreshErr error
 }
+
+const (
+	defaultRefreshInterval = 30 * time.Second
+	defaultRefreshThrottle = 5 * time.Second
+)
 
 // driftVerdict memoises the expensive "did config.plist change" check for one
 // (mtime,size) pair, so the 2 s list poll does not spawn plutil repeatedly.
@@ -81,14 +98,17 @@ func New(cfg config.Config, st *store.Store, mgr qemu.Controller, log *slog.Logg
 		log = slog.Default()
 	}
 	s := &Service{
-		cfg:        cfg,
-		store:      st,
-		mgr:        mgr,
-		log:        log,
-		alloc:      qemu.NewAllocator(cfg),
-		started:    time.Now(),
-		now:        time.Now,
-		driftCache: make(map[string]driftVerdict),
+		cfg:             cfg,
+		store:           st,
+		mgr:             mgr,
+		log:             log,
+		alloc:           qemu.NewAllocator(cfg),
+		remote:          newRemoteManager(cfg, log),
+		started:         time.Now(),
+		now:             time.Now,
+		driftCache:      make(map[string]driftVerdict),
+		refreshInterval: defaultRefreshInterval,
+		refreshThrottle: defaultRefreshThrottle,
 	}
 	s.probeBindable = func(vm *store.VM, port int) error {
 		return qemu.ProbeBindable(cfg, vm, port)
@@ -127,6 +147,100 @@ func (s *Service) List(ctx context.Context) ([]VMView, error) {
 	return views, nil
 }
 
+// RefreshLocalDiskUsage stats every local VM's disk files and persists
+// ActualSizeBytes when it changed. Remote records and CD-ROMs are untouched;
+// VirtualSizeBytes is never rewritten. A missing file is skipped (the Missing
+// flag is maintained elsewhere).
+func (s *Service) RefreshLocalDiskUsage() {
+	s.refreshLocalDiskUsageFor(nil)
+}
+
+// refreshLocalDiskUsageFor refreshes all local VMs, or just one when only is
+// non-nil.
+func (s *Service) refreshLocalDiskUsageFor(only *store.VM) {
+	var vms []*store.VM
+	if only != nil {
+		vms = []*store.VM{only}
+	} else {
+		vms = s.store.List()
+	}
+	for _, vm := range vms {
+		if vm.Remote != nil {
+			continue
+		}
+		sizes := make(map[string]int64)
+		for _, d := range vm.Disks {
+			if d.Media != "disk" {
+				continue
+			}
+			info, err := os.Stat(d.Path)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			if info.Size() != d.ActualSizeBytes {
+				sizes[d.Path] = info.Size()
+			}
+		}
+		if len(sizes) == 0 {
+			continue
+		}
+		_, err := s.store.Update(vm.ID, func(u *store.VM) error {
+			for i := range u.Disks {
+				d := &u.Disks[i]
+				if d.Media != "disk" {
+					continue
+				}
+				if size, ok := sizes[d.Path]; ok {
+					d.ActualSizeBytes = size
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			s.log.Warn("local disk usage refresh failed", "vm", vm.ID, "err", err)
+		}
+	}
+}
+
+// RunBackgroundRefresh runs one refresh immediately, then repeats every
+// refreshInterval until ctx is cancelled. Remote failures are logged and never
+// interrupt the loop; the stored state stays untouched on failure.
+func (s *Service) RunBackgroundRefresh(ctx context.Context) {
+	s.runRefreshOnce(ctx)
+	interval := s.refreshInterval
+	if interval <= 0 {
+		interval = defaultRefreshInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runRefreshOnce(ctx)
+		}
+	}
+}
+
+func (s *Service) runRefreshOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	// 先刷本地磁盘，再刷远程：远程 SSH 可能耗时，不能拖慢本地大小更新。
+	s.RefreshLocalDiskUsage()
+	if ctx.Err() != nil {
+		return
+	}
+	// 未配置远程主机时后台循环静默跳过，不调用 SSH 也不记 Warn。
+	if strings.TrimSpace(s.remote.Config().Host) == "" {
+		return
+	}
+	if _, err := s.RefreshRemote(ctx); err != nil && ctx.Err() == nil {
+		s.log.Warn("remote background refresh failed", "err", err)
+	}
+}
+
 // VNCClients exposes the controller's QMP client list to the HTTP layer, which
 // attributes each client to a browser console by its source endpoint.
 func (s *Service) VNCClients(ctx context.Context, id string) ([]qemu.VNCClient, bool, error) {
@@ -151,13 +265,23 @@ func (s *Service) Get(ctx context.Context, id string) (VMView, error) {
 	return s.view(vm, s.mgr.Runtime(id)), nil
 }
 
-// Start boots a VM. Ports are materialised and persisted first so that a
-// restart of the manager can reconstruct the exact argv. Automatic ports held
-// by an external process are reassigned and written back before QEMU starts.
+// Start boots a VM. Remote VMs take the SSH branch before any local port
+// assignment; local VMs materialise ports first so that a restart of the
+// manager can reconstruct the exact argv. Automatic ports held by an external
+// process are reassigned and written back before QEMU starts.
 func (s *Service) Start(ctx context.Context, id string) (VMView, error) {
+	vm, err := s.get(id)
+	if err != nil {
+		return VMView{}, err
+	}
+	if vm.Remote != nil {
+		unlock := s.lockVMAction(id)
+		defer unlock()
+		return s.startRemote(ctx, vm)
+	}
 	unlock := s.lockVMAction(id)
 	defer unlock()
-	vm, err := s.ensureAssigned(ctx, id)
+	vm, err = s.ensureAssigned(ctx, id)
 	if err != nil {
 		return VMView{}, err
 	}
@@ -173,6 +297,11 @@ func (s *Service) Start(ctx context.Context, id string) (VMView, error) {
 		return VMView{}, err
 	}
 	s.log.Info("vm start", "vm", id, "pid", rv.PID)
+	// 启动后立即刷新这台 VM 的磁盘实际占用，响应里即可看到最新值。
+	s.refreshLocalDiskUsageFor(vm)
+	if updated, ok := s.store.Get(vm.ID); ok {
+		vm = updated
+	}
 	// Starting must not auto-open a viewer: the console is user-driven via the
 	// manual "显示"/noVNC entries, which keep calling Display explicitly.
 	view := s.view(vm, rv)
@@ -180,11 +309,15 @@ func (s *Service) Start(ctx context.Context, id string) (VMView, error) {
 	return view, nil
 }
 
-// Stop stops a VM gracefully (force=true skips system_powerdown).
+// Stop stops a VM gracefully (force=true skips system_powerdown). Remote VMs
+// map force onto vmrun's hard stop before the local timeout logic applies.
 func (s *Service) Stop(ctx context.Context, id string, force bool, timeout time.Duration) (VMView, error) {
 	vm, err := s.get(id)
 	if err != nil {
 		return VMView{}, err
+	}
+	if vm.Remote != nil {
+		return s.stopRemote(ctx, vm, force)
 	}
 	timeout, err = s.stopTimeout(timeout)
 	if err != nil {
@@ -199,10 +332,20 @@ func (s *Service) Stop(ctx context.Context, id string, force bool, timeout time.
 
 // Restart stops the VM, reassigns busy automatic ports against the post-stop
 // occupancy (its own QEMU has released them by then), persists them and starts.
+// Remote VMs take the SSH branch (vmrun reset soft) before port assignment.
 func (s *Service) Restart(ctx context.Context, id string, timeout time.Duration) (VMView, error) {
+	vm, err := s.get(id)
+	if err != nil {
+		return VMView{}, err
+	}
+	if vm.Remote != nil {
+		unlock := s.lockVMAction(id)
+		defer unlock()
+		return s.restartRemote(ctx, vm)
+	}
 	unlock := s.lockVMAction(id)
 	defer unlock()
-	vm, err := s.ensureAssigned(ctx, id)
+	vm, err = s.ensureAssigned(ctx, id)
 	if err != nil {
 		return VMView{}, err
 	}
@@ -239,6 +382,11 @@ func (s *Service) Restart(ctx context.Context, id string, timeout time.Duration)
 		return VMView{}, err
 	}
 	s.log.Info("vm restart", "vm", id, "timeout", timeout.String())
+	// 重启后立即刷新这台 VM 的磁盘实际占用，响应里即可看到最新值。
+	s.refreshLocalDiskUsageFor(vm)
+	if updated, ok := s.store.Get(vm.ID); ok {
+		vm = updated
+	}
 	view := s.view(vm, s.mgr.Runtime(id))
 	view.PortChanges = changes
 	return view, nil
@@ -288,6 +436,15 @@ func (s *Service) Delete(ctx context.Context, id string, deleteDisks bool) error
 	vm, err := s.get(id)
 	if err != nil {
 		return err
+	}
+	if vm.Remote != nil {
+		// 远程 VM 严禁触碰远端文件：deleteDisks 参数被显式忽略，只删除本地
+		// 目录条目，绝不调用 deleteVMDisks 或任何本机磁盘清理，也不做预检。
+		if _, err := s.store.Delete(id); err != nil {
+			return err
+		}
+		s.log.Info("remote vm record deleted", "vm", id, "host", vm.Remote.Host)
+		return nil
 	}
 	if stateBusy(string(s.mgr.Runtime(id).State)) {
 		return qmerr.New("vm_running", 409, "虚拟机运行中，无法删除").WithDetail("id", id)
@@ -376,6 +533,9 @@ func statsView(stats qemu.VMStats) *VMStatsView {
 // view maps store + runtime to the frozen API shape and appends dynamic
 // warnings. It never mutates the stored record.
 func (s *Service) view(vm *store.VM, rv qemu.RuntimeView) VMView {
+	if vm.Remote != nil {
+		return s.remoteView(vm)
+	}
 	state := string(rv.State)
 	if state == "" {
 		state = "stopped"
@@ -405,6 +565,7 @@ func (s *Service) view(vm *store.VM, rv qemu.RuntimeView) VMView {
 		Balloon:         vm.Balloon,
 		ExtraArgs:       append([]string(nil), vm.ExtraArgs...),
 		Notes:           append([]string(nil), vm.Notes...),
+		Group:           vm.Group,
 		LANIP:           s.cfg.LANIP,
 		UTMPath:         vm.UTMPath,
 		UTMUUID:         vm.UTMUUID,
@@ -437,6 +598,12 @@ func (s *Service) view(vm *store.VM, rv qemu.RuntimeView) VMView {
 			ActualSizeBytes:  d.ActualSizeBytes,
 			Missing:          d.Missing,
 		})
+	}
+	if len(vm.ExtraNetworks) > 0 {
+		out.ExtraNetworks = make([]NetworkView, 0, len(vm.ExtraNetworks))
+		for i := range vm.ExtraNetworks {
+			out.ExtraNetworks = append(out.ExtraNetworks, extraNetworkView(&vm.ExtraNetworks[i]))
+		}
 	}
 	out.Serial = make([]SerialView, 0, len(vm.Serial))
 	for _, sr := range vm.Serial {
@@ -506,11 +673,11 @@ func (s *Service) view(vm *store.VM, rv qemu.RuntimeView) VMView {
 }
 
 // networkView renders the user-NAT NIC. guestIPs/ipState come from the
-// manager's cached guest-agent answer or the QEMU user-network fallback; only
-// states that describe a running VM reach the view — ok/unavailable/
-// no_channel/channel_down/user_net/probing. unknown (stopped, external, query
-// failure) stays empty so the API carries no ip fields at all instead of an
-// empty list or a fake "unavailable".
+// manager's cached guest-agent answer, the QEMU user-network fallback or the
+// bridged ARP fallback; only states that describe a running VM reach the view
+// — ok/unavailable/no_channel/channel_down/user_net/arp/probing. unknown
+// (stopped, external, query failure) stays empty so the API carries no ip
+// fields at all instead of an empty list or a fake "unavailable".
 func networkView(n *store.Network, lanIP string, guestIPs []string, ipState string, sshPortAuto bool) *NetworkView {
 	if n == nil {
 		return nil
@@ -549,11 +716,25 @@ func networkView(n *store.Network, lanIP string, guestIPs []string, ipState stri
 	}
 	if ipState == qemu.IPStateOK || ipState == qemu.IPStateUnavailable ||
 		ipState == qemu.IPStateNoChannel || ipState == qemu.IPStateChannelDown ||
-		ipState == qemu.IPStateUserNet || ipState == qemu.IPStateProbing {
+		ipState == qemu.IPStateUserNet || ipState == qemu.IPStateARP ||
+		ipState == qemu.IPStateProbing {
 		out.GuestIPs = guestIPs
 		out.IPState = ipState
 	}
 	return out
+}
+
+// extraNetworkView renders one additional NIC. Extras have no SSH forward, no
+// hostfwd and no guest-IP attribution of their own, so ssh_host stays empty
+// and hostfwd is always an empty list.
+func extraNetworkView(n *store.Network) NetworkView {
+	out := networkView(n, "", nil, qemu.IPStateUnknown, false)
+	if out == nil {
+		return NetworkView{}
+	}
+	out.SSHHost = ""
+	out.HostFwd = []HostFwdView{}
+	return *out
 }
 
 func displayView(d store.Display, bindHost string, vncPortAuto bool) DisplayView {
@@ -697,29 +878,45 @@ func (s *Service) deleteUTMBundle(vm *store.VM) error {
 		return qmerr.New(qmerr.CodeDiskPathGuard, 400, "UTM bundle 目录不存在或不是目录，拒绝删除磁盘").
 			WithDetail("path", vm.UTMPath)
 	}
+	extraDir := s.cfg.VMDir(vm.ID)
+	extraDirAllowed := isDirectChild(s.cfg.VMsDir, extraDir)
+	hasExtraDisk := false
 	for _, d := range vm.Disks {
 		if d.Path == "" {
 			continue
 		}
-		if !isInsideDir(vm.UTMPath, d.Path) {
-			return qmerr.New(qmerr.CodeDiskPathGuard, 400, "存在 UTM bundle 之外的磁盘路径，拒绝删除磁盘").
-				WithDetail("bundle", vm.UTMPath).WithDetail("path", d.Path)
+		if isInsideDir(vm.UTMPath, d.Path) {
+			continue
 		}
+		// Disks added through AddDisk live in VMsDir/<id>/data-N.qcow2 rather
+		// than inside the UTM bundle. They are allowed only as direct children
+		// of this VM's manager directory; any other path still rejects the
+		// whole delete so nothing is removed.
+		if extraDirAllowed && isDirectChild(extraDir, d.Path) {
+			hasExtraDisk = true
+			continue
+		}
+		return qmerr.New(qmerr.CodeDiskPathGuard, 400, "存在 UTM bundle 之外的磁盘路径，拒绝删除磁盘").
+			WithDetail("bundle", vm.UTMPath).WithDetail("path", d.Path)
 	}
 	if err := os.RemoveAll(vm.UTMPath); err != nil {
 		return qmerr.Wrap(qmerr.CodeInternal, 500, "删除 UTM bundle 失败", err).WithDetail("path", vm.UTMPath)
 	}
-	s.log.Info("vm disks deleted", "vm", vm.ID, "source", vm.Source, "path", vm.UTMPath)
+	if hasExtraDisk {
+		if err := os.RemoveAll(extraDir); err != nil {
+			return qmerr.Wrap(qmerr.CodeInternal, 500, "删除新增磁盘目录失败", err).WithDetail("path", extraDir)
+		}
+	}
+	s.log.Info("vm disks deleted", "vm", vm.ID, "source", vm.Source, "path", vm.UTMPath, "extra_dir", extraDir)
 	return nil
 }
 
 // deletePortableDisks removes only the referenced disk files, never a
 // directory and never recursively. Files that are already gone are tolerated.
+// Added disks live under VMsDir/<id>; once the referenced files are removed
+// that manager directory (holding only added disks) is removed as well.
 func (s *Service) deletePortableDisks(vm *store.VM) error {
 	paths := vmDiskPaths(vm)
-	if len(paths) == 0 {
-		return nil
-	}
 	// Validation pass first: os.Remove would happily delete an empty
 	// directory, so a directory on the list must reject the whole delete.
 	for _, path := range paths {
@@ -738,6 +935,16 @@ func (s *Service) deletePortableDisks(vm *store.VM) error {
 	for _, path := range paths {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return qmerr.Wrap(qmerr.CodeInternal, 500, "删除磁盘文件失败", err).WithDetail("path", path)
+		}
+	}
+	extraDir := s.cfg.VMDir(vm.ID)
+	if isDirectChild(s.cfg.VMsDir, extraDir) {
+		if _, err := os.Stat(extraDir); err == nil {
+			if err := os.RemoveAll(extraDir); err != nil {
+				return qmerr.Wrap(qmerr.CodeInternal, 500, "删除新增磁盘目录失败", err).WithDetail("path", extraDir)
+			}
+		} else if !os.IsNotExist(err) {
+			return qmerr.Wrap(qmerr.CodeInternal, 500, "检查新增磁盘目录失败", err).WithDetail("path", extraDir)
 		}
 	}
 	s.log.Info("vm disks deleted", "vm", vm.ID, "source", vm.Source, "paths", len(paths))

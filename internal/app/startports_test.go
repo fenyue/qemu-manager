@@ -28,34 +28,31 @@ func setBusyPorts(svc *Service, busy map[int]bool) {
 	}
 }
 
-func TestReassignBusyVNCPort(t *testing.T) {
+func TestBusyVNCPortKeeps409(t *testing.T) {
 	svc, _, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, func(vm *store.VM) {
 		vm.Display.VNCPort = 5910
 	})
 	setBusyPorts(svc, map[int]bool{5910: true})
 
-	vm := mustGet(t, st, testVMID)
-	changes, err := svc.reassignBusyPorts(vm)
-	if err != nil {
-		t.Fatalf("reassign: %v", err)
+	_, err := svc.reassignBusyPorts(mustGet(t, st, testVMID))
+	mustCode(t, err, "port_in_use")
+	qe := qmerr.From(err)
+	if qe.Details["pinned"] != true || qe.Details["kind"] != "vnc" {
+		t.Fatalf("details = %+v", qe.Details)
 	}
-	if len(changes) != 1 {
-		t.Fatalf("changes = %+v", changes)
+	if holder, _ := qe.Details["holder"].(string); !strings.Contains(holder, "fake-holder") {
+		t.Fatalf("holder detail = %+v", qe.Details)
 	}
-	change := changes[0]
-	if change.Kind != "vnc" || change.Old != 5910 || change.New != 5911 {
-		t.Fatalf("change = %+v", change)
+	if !strings.Contains(qe.Message, "固定不变") {
+		t.Fatalf("message = %q", qe.Message)
 	}
-	if !strings.Contains(change.Holder, "PID ") || !strings.Contains(change.Holder, "fake-holder") {
-		t.Fatalf("holder = %q", change.Holder)
-	}
-	if got := mustGet(t, st, testVMID).Display.VNCPort; got != 5911 {
-		t.Fatalf("stored vnc = %d", got)
+	if got := mustGet(t, st, testVMID).Display.VNCPort; got != 5910 {
+		t.Fatalf("vnc port changed to %d", got)
 	}
 }
 
-func TestReassignBusySSHPort(t *testing.T) {
+func TestBusySSHPortKeeps409(t *testing.T) {
 	svc, _, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, func(vm *store.VM) {
 		vm.Display.VNCPort = 5910
@@ -63,15 +60,14 @@ func TestReassignBusySSHPort(t *testing.T) {
 	})
 	setBusyPorts(svc, map[int]bool{2200: true})
 
-	changes, err := svc.reassignBusyPorts(mustGet(t, st, testVMID))
-	if err != nil {
-		t.Fatalf("reassign: %v", err)
+	_, err := svc.reassignBusyPorts(mustGet(t, st, testVMID))
+	mustCode(t, err, "port_in_use")
+	qe := qmerr.From(err)
+	if qe.Details["kind"] != "ssh" || qe.Details["port"] != 2200 {
+		t.Fatalf("details = %+v", qe.Details)
 	}
-	if len(changes) != 1 || changes[0].Kind != "ssh" || changes[0].Old != 2200 || changes[0].New != 2201 {
-		t.Fatalf("changes = %+v", changes)
-	}
-	if got := sshHostPort(mustGet(t, st, testVMID)); got != 2201 {
-		t.Fatalf("stored ssh = %d", got)
+	if got := sshHostPort(mustGet(t, st, testVMID)); got != 2200 {
+		t.Fatalf("ssh port changed to %d", got)
 	}
 }
 
@@ -113,7 +109,7 @@ func TestBusyPinnedPortKeeps409(t *testing.T) {
 	if holder, _ := qe.Details["holder"].(string); !strings.Contains(holder, "fake-holder") {
 		t.Fatalf("holder detail = %+v", qe.Details)
 	}
-	if !strings.Contains(qe.Message, "手动指定") {
+	if !strings.Contains(qe.Message, "固定不变") {
 		t.Fatalf("message = %q", qe.Message)
 	}
 	if got := mustGet(t, st, testVMID).Display.VNCPort; got != 5910 {
@@ -142,7 +138,7 @@ func TestBusyPortOwnedByOtherVMKeeps409(t *testing.T) {
 	}
 }
 
-func TestAllAutomaticPortsBusyKeeps409(t *testing.T) {
+func TestAllVNCPortsBusyKeeps409(t *testing.T) {
 	svc, _, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, func(vm *store.VM) {
 		vm.Display.VNCPort = 5910
@@ -155,11 +151,11 @@ func TestAllAutomaticPortsBusyKeeps409(t *testing.T) {
 
 	_, err := svc.reassignBusyPorts(mustGet(t, st, testVMID))
 	mustCode(t, err, "port_in_use")
-	if !strings.Contains(err.Error(), "已无可用端口") {
+	if !strings.Contains(err.Error(), "固定不变") {
 		t.Fatalf("message = %q", err.Error())
 	}
 	if got := mustGet(t, st, testVMID).Display.VNCPort; got != 5910 {
-		t.Fatalf("record changed despite no free port: %d", got)
+		t.Fatalf("record changed despite busy port: %d", got)
 	}
 }
 
@@ -167,23 +163,23 @@ func TestReassignSkipsOwnOtherPorts(t *testing.T) {
 	svc, _, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, func(vm *store.VM) {
 		vm.Display.VNCPort = 5910
-		vm.Network.HostFwd = []store.HostFwd{
-			{Protocol: "tcp", HostAddress: "127.0.0.1", HostPort: 2200, GuestPort: 22},
-			{Protocol: "tcp", HostAddress: "127.0.0.1", HostPort: 2201, GuestPort: 8080},
+		vm.Serial = []store.Serial{
+			{Hardware: "pci-serial", Port: 4400},
+			{Hardware: "pci-serial", Port: 4401},
 		}
 	})
-	setBusyPorts(svc, map[int]bool{2200: true})
+	setBusyPorts(svc, map[int]bool{4400: true})
 
 	changes, err := svc.reassignBusyPorts(mustGet(t, st, testVMID))
 	if err != nil {
 		t.Fatalf("reassign: %v", err)
 	}
-	if len(changes) != 1 || changes[0].New != 2202 {
-		t.Fatalf("changes = %+v, want SSH 2200 -> 2202 (2201 is this VM's other forward)", changes)
+	if len(changes) != 1 || changes[0].New != 4402 {
+		t.Fatalf("changes = %+v, want serial 4400 -> 4402 (4401 is this VM's other serial)", changes)
 	}
 	stored := mustGet(t, st, testVMID)
-	if stored.Network.HostFwd[0].HostPort != 2202 || stored.Network.HostFwd[1].HostPort != 2201 {
-		t.Fatalf("hostfwd = %+v", stored.Network.HostFwd)
+	if stored.Serial[0].Port != 4402 || stored.Serial[1].Port != 4401 {
+		t.Fatalf("serial = %+v", stored.Serial)
 	}
 }
 

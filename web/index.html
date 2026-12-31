@@ -23,11 +23,15 @@
         <input id="search" type="search" placeholder="搜索虚拟机" aria-label="搜索虚拟机">
         <button id="btn-create" class="primary" type="button">新建</button>
         <button id="btn-import" type="button">导入</button>
+        <button id="btn-groups" type="button" title="管理虚拟机分组">分组</button>
+        <button id="btn-remote-sync" type="button" title="从远程 VMware 主机同步虚拟机列表">同步 VMware</button>
       </div>
       <ul id="vm-list" class="vm-list" role="listbox" aria-label="虚拟机列表"></ul>
       <div id="list-empty" class="empty" hidden>暂无虚拟机</div>
       <div id="sidebar-counts" class="sidebar-foot"></div>
     </aside>
+
+    <div id="sidebar-splitter" class="splitter" role="separator" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="560" tabindex="0" aria-label="调整侧栏宽度"></div>
 
     <main class="detail">
       <div id="detail-empty" class="empty">选择左侧虚拟机查看详情</div>
@@ -123,7 +127,7 @@
           </select>
         </label>
         <label class="field">VNC 端口
-          <select id="create-vnc"><option value="0">自动分配</option></select>
+          <select id="create-vnc"><option value="0">自动分配（创建时选定，之后固定）</option></select>
         </label>
         <label class="field">网络
           <select id="create-network">
@@ -208,6 +212,10 @@
           <label class="field">名称
             <input id="settings-name" type="text" maxlength="64">
           </label>
+          <label class="field">分组
+            <input id="settings-group" type="text" maxlength="80" list="settings-group-options" placeholder="例如：开发环境 / 测试 / 客户">
+          </label>
+          <datalist id="settings-group-options"></datalist>
           <label class="field">内存
             <select id="settings-memory">
               <option value="1024">1 GiB</option>
@@ -251,7 +259,7 @@
         <label class="field">备注（每行一条，保存后显示在详情页；最多 20 行、每行 200 字、合计不超过 2000 字）
           <textarea id="settings-notes" rows="4" spellcheck="false" placeholder="用途、负责人、端口约定等"></textarea>
         </label>
-        <p class="hint">设置只在虚拟机停止时生效；连接地址卡里的 VNC/SSH 端口可随时修改，都在下一次启动应用。</p>
+        <p class="hint">分组与备注保存后立即生效（运行中的虚拟机也能改）；其余设置只在虚拟机停止时生效；连接地址卡里的 VNC/SSH 端口可随时修改，都在下一次启动应用。</p>
       </section>
 
       <section class="tab-panel" data-panel="display" hidden>
@@ -267,7 +275,7 @@
             </select>
           </label>
           <label class="field">VNC 端口
-            <select id="settings-vnc"><option value="0">自动分配</option></select>
+            <select id="settings-vnc"><option value="0">未分配（首次启动时自动选择）</option></select>
           </label>
           <label class="field">输入设备
             <select id="settings-input">
@@ -278,7 +286,7 @@
           </label>
         </div>
         <label class="check"><input id="settings-audio" type="checkbox"> 启用音频（coreaudio）</label>
-        <p class="hint">“自动分配”在启动时发现端口被外部程序占用会自动换一个；手动选择的端口固定不变，被占用会报错。</p>
+        <p class="hint">VNC 端口分配后固定不变，只有在这里手动修改才会变；启动时若端口被其它程序占用会报错并提示占用者，请回来改一个端口。</p>
         <p class="hint">文本剪贴板需客户机安装并运行 <code>spice-vdagent</code>；文件传输暂不支持。</p>
       </section>
 
@@ -287,7 +295,26 @@
         <label class="field">CD / ISO
           <select id="settings-cd"></select>
         </label>
-        <p class="hint">磁盘扩容、新增磁盘与快照属于二期功能。</p>
+        <div class="add-section">
+          <div class="add-title">新增硬盘</div>
+          <p class="hint">新硬盘会在虚拟机下次启动时挂载；磁盘扩容与快照暂不支持。</p>
+          <p class="hint">新增/删除后下方列表立即更新，其他未保存的修改不受影响；变更在下次启动虚拟机时生效。</p>
+          <div class="grid2">
+            <label class="field">容量（GiB）
+              <input id="add-disk-size" type="number" min="1" max="2048" step="1" value="20">
+            </label>
+            <label class="field">接口
+              <select id="add-disk-interface">
+                <option value="virtio">virtio（通用，推荐）</option>
+                <option value="nvme">NVMe</option>
+              </select>
+            </label>
+          </div>
+          <p id="add-disk-hint" class="hint" hidden>虚拟机运行中，停止后才能新增硬盘。</p>
+          <div class="row-between">
+            <button id="btn-add-disk" type="button">新增硬盘</button>
+          </div>
+        </div>
       </section>
 
       <section class="tab-panel" data-panel="network" hidden>
@@ -310,8 +337,26 @@
         </div>
         <label class="check"><input id="settings-ssh" type="checkbox"> 启用 SSH 端口转发（guest 22）</label>
         <label class="check"><input id="settings-lan-access" type="checkbox"> 允许局域网访问 VNC/SSH（仅限可信局域网）</label>
-        <p class="hint">SSH 端口选“自动分配”时，启动遇到占用会自动更换；手动选择后固定不变。</p>
-        <p class="hint">桥接模式需要 macOS 上已安装并运行 socket_vmnet 的 bridged 服务；切换后客户机通过 DHCP 获取局域网 IP，SSH 直接用该 IP:22，不再使用宿主机端口转发。</p>
+        <div class="add-section">
+          <div class="add-title">额外网卡</div>
+          <p class="hint">新增/删除后下方列表立即更新，其他未保存的修改不受影响；变更在下次启动虚拟机时生效。</p>
+          <div id="settings-extra-nets" class="net-list"></div>
+          <div class="grid2">
+            <label class="field">新增网卡模式
+              <select id="add-net-mode">
+                <option value="bridged">桥接（局域网独立 IP）</option>
+                <option value="user">仅主机 NAT（仅出站）</option>
+              </select>
+            </label>
+          </div>
+          <p id="add-net-limit" class="hint" hidden>同一台虚拟机最多只能有一块桥接网卡（socket_vmnet 一次只能提供一条桥接通道），新增网卡只能选 user（仅主机 NAT）。</p>
+          <p id="add-net-hint" class="hint" hidden>虚拟机运行中，停止后才能新增或删除网卡。</p>
+          <div class="row-between">
+            <button id="btn-add-network" type="button">新增网络</button>
+          </div>
+        </div>
+        <p class="hint">SSH 端口分配后固定不变，只有在这里或连接地址卡里手动修改才会变；启动时若端口被占用会报错并提示占用者。</p>
+        <p class="hint">桥接模式需要 macOS 上已安装并运行 socket_vmnet 的 bridged 服务；切换后客户机从局域网 DHCP 获取自己的 IP，SSH 等客户机内服务直接用该 IP 连接，不再使用宿主机端口转发；VNC 仍由宿主机上的 QEMU 端口提供（网页控制台照常使用）。</p>
         <p class="hint">VNC 无密码，请只在可信局域网开启。</p>
       </section>
 
@@ -387,6 +432,48 @@
       <button type="button" data-close>取消</button>
       <button id="btn-unblock-confirm" type="button" class="primary">允许启动</button>
     </div>
+  </dialog>
+
+  <dialog id="dlg-groups" class="modal wide">
+    <h2>管理分组</h2>
+    <p class="hint">填写分组名后点「保存」，分组立即生效；留空表示移出分组；分组名最多 40 字。</p>
+    <datalist id="groups-options"></datalist>
+    <div id="groups-vm-list" class="groups-vm-list"></div>
+    <div class="modal-actions">
+      <button type="button" data-close>取消</button>
+      <button id="btn-groups-save" type="button" class="primary">保存</button>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-remote-config" class="modal wide">
+    <form id="form-remote-config">
+      <h2>VMware 远程主机</h2>
+      <p class="hint">同步做什么：通过 SSH 连接到运行 VMware Workstation 的 Windows 主机，读取上面的虚拟机列表（名称、配置、磁盘占用、运行状态）并显示到左侧；启动/停止经 SSH 调用 vmrun 完成。不会复制或改动远程虚拟机的磁盘。</p>
+      <p class="hint">远程虚拟机的 IP 由 VMware 的 DHCP 分配，可能变化，不是固定的；当前版本不采集也不显示远程虚拟机的客户机 IP（只显示主机地址、运行状态和磁盘占用）。</p>
+      <div class="grid2">
+        <label class="field">主机地址
+          <input id="remote-host" type="text" maxlength="253" required placeholder="例如 192.168.1.69">
+        </label>
+        <label class="field">SSH 端口
+          <input id="remote-port" type="number" min="1" max="65535" step="1" value="22" required>
+        </label>
+        <label class="field">SSH 用户名
+          <input id="remote-user" type="text" maxlength="64" required placeholder="例如 admin">
+        </label>
+      </div>
+      <section class="remote-setup">
+        <h3>Windows 主机需要准备什么</h3>
+        <div id="remote-setup-steps" class="setup-steps"></div>
+        <h4>本机公钥（配置免密登录用）</h4>
+        <div id="remote-setup-keys" class="setup-keys"></div>
+        <h4>自动上传的脚本</h4>
+        <div id="remote-setup-scripts" class="setup-scripts"></div>
+      </section>
+      <div class="modal-actions">
+        <button type="button" data-close>取消</button>
+        <button id="btn-remote-save" type="submit" class="primary">保存并同步</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>

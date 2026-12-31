@@ -307,7 +307,11 @@ func runQEMUImgCreate(ctx context.Context, binary, path string, sizeGB int) erro
 		if len(detail) > 2000 {
 			detail = detail[len(detail)-2000:]
 		}
-		return qmerr.Wrap("internal", 500, "qemu-img create 失败", err).
+		msg := "qemu-img create 失败"
+		if detail != "" {
+			msg += "：" + detail
+		}
+		return qmerr.Wrap("internal", 500, msg, err).
 			WithDetail("path", path).WithDetail("output", detail)
 	}
 	return nil

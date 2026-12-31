@@ -15,8 +15,8 @@ import (
 )
 
 // installServiceOther installs a user-level autostart entry on Linux/Windows.
-// It deliberately avoids system-wide services: QEMU, state and TLS keys all
-// belong to the invoking user.
+// It deliberately avoids system-wide services: QEMU and state belong to the
+// invoking user.
 func installServiceOther(cfg config.Config, bin string, dryRun bool, stdout, stderr io.Writer) int {
 	args := serviceArgs(cfg, bin)
 	switch runtime.GOOS {
@@ -126,9 +126,6 @@ func serviceArgs(cfg config.Config, bin string) []string {
 		return append(args, "--config", cfg.ConfigFile)
 	}
 	args = append(args, "--listen", cfg.ListenAddr, "--data", cfg.StateDir, "--utm-root", cfg.UTMRoot)
-	if cfg.TLS {
-		args = append(args, "--tls")
-	}
 	return args
 }
 

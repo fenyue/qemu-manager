@@ -37,6 +37,9 @@ type Backend interface {
 	Get(context.Context, string) (app.VMView, error)
 	Create(context.Context, app.CreateRequest) (app.VMView, error)
 	Patch(context.Context, string, app.PatchRequest) (app.VMView, error)
+	AddDisk(context.Context, string, app.AddDiskRequest) (app.VMView, error)
+	AddNetwork(context.Context, string, app.AddNetworkRequest) (app.VMView, error)
+	RemoveNetwork(context.Context, string, int) (app.VMView, error)
 	Delete(context.Context, string, bool) error
 	Start(context.Context, string) (app.VMView, error)
 	Stop(context.Context, string, bool, time.Duration) (app.VMView, error)
@@ -50,6 +53,24 @@ type Backend interface {
 	Profiles(context.Context) ([]app.ProfileInfo, error)
 	System(context.Context) (app.SystemInfo, error)
 	Health(context.Context) app.Health
+	// RemoteConfig returns the persisted remote host configuration.
+	RemoteConfig() app.RemoteConfig
+	// RemoteSetupInfo returns local public keys, helper scripts and preparation
+	// steps for the remote Windows host.
+	RemoteSetupInfo() app.RemoteSetupInfo
+	// RemoteScript returns the raw bytes of one whitelisted helper script.
+	RemoteScript(string) ([]byte, bool)
+	// RemoteSetConfig validates and persists the remote host configuration.
+	RemoteSetConfig(app.RemoteConfigRequest) (app.RemoteConfig, error)
+	// SyncRemote probes the remote host's VMware catalogue and upserts it.
+	SyncRemote(context.Context) (app.RemoteSyncResult, error)
+	// RefreshRemote runs the lightweight refresh used when the management page
+	// opens: it reuses already-uploaded scripts and is throttled server-side.
+	RefreshRemote(context.Context) (app.RemoteSyncResult, error)
+	// RefreshRemoteState re-measures one VM and returns its fresh state
+	// string ("running"/"stopped"). Remote records run a probe-one round trip
+	// and persist the result; local records re-read the cached view.
+	RefreshRemoteState(id string) (string, error)
 }
 
 // Options configures the HTTP server.
@@ -155,6 +176,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/vms", s.handleCreate)
 	mux.HandleFunc("GET /api/vms/{id}", s.handleGet)
 	mux.HandleFunc("PATCH /api/vms/{id}", s.handlePatch)
+	mux.HandleFunc("POST /api/vms/{id}/disks", s.handleAddDisk)
+	mux.HandleFunc("POST /api/vms/{id}/networks", s.handleAddNetwork)
+	mux.HandleFunc("DELETE /api/vms/{id}/networks/{index}", s.handleRemoveNetwork)
 	mux.HandleFunc("DELETE /api/vms/{id}", s.handleDelete)
 	mux.HandleFunc("POST /api/vms/{id}/start", s.handleStart)
 	mux.HandleFunc("POST /api/vms/{id}/stop", s.handleStop)
@@ -165,6 +189,12 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vms/{id}/logs", s.handleLogs)
 	mux.HandleFunc("POST /api/import/scan", s.handleScan)
 	mux.HandleFunc("POST /api/import", s.handleImport)
+	mux.HandleFunc("GET /api/remotes", s.handleRemoteGet)
+	mux.HandleFunc("PUT /api/remotes", s.handleRemotePut)
+	mux.HandleFunc("GET /api/remotes/setup-info", s.handleRemoteSetupInfo)
+	mux.HandleFunc("GET /api/remotes/scripts/{name}", s.handleRemoteScript)
+	mux.HandleFunc("POST /api/remotes/sync", s.handleRemoteSync)
+	mux.HandleFunc("POST /api/remotes/refresh", s.handleRemoteRefresh)
 	mux.HandleFunc("GET /api/isos", s.handleISOs)
 	mux.HandleFunc("GET /api/profiles", s.handleProfiles)
 

@@ -90,4 +90,20 @@ export const api = {
   isos: (root = "") =>
     request(`/api/isos${root ? `?root=${encodeURIComponent(root)}` : ""}`),
   profiles: () => request("/api/profiles"),
+  // 远程 VMware 主机：GET 返回 {remote: 配置|null}，PUT 保存配置，
+  // sync 触发 vmrun 清单同步（出错时后端返回中文 error 字段）。
+  remotes: () => request("/api/remotes"),
+  saveRemote: (body) => request("/api/remotes", { method: "PUT", body }),
+  syncRemote: () => request("/api/remotes/sync", { method: "POST" }),
+  // 轻量刷新：只触发后端对远程主机的探针（服务端自带 5 秒节流），不重传脚本。
+  refreshRemote: () => request("/api/remotes/refresh", { method: "POST" }),
+  // 远程主机准备信息：本机公钥、待上传脚本清单与准备步骤。
+  remoteSetupInfo: () => request("/api/remotes/setup-info"),
+  // 新增/删除磁盘与额外网卡（均返回更新后的 VMView）。
+  addDisk: (id, body) =>
+    request(`/api/vms/${encodeURIComponent(id)}/disks`, { method: "POST", body }),
+  addNetwork: (id, body) =>
+    request(`/api/vms/${encodeURIComponent(id)}/networks`, { method: "POST", body }),
+  removeNetwork: (id, index) =>
+    request(`/api/vms/${encodeURIComponent(id)}/networks/${index}`, { method: "DELETE" }),
 };

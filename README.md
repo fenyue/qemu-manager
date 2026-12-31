@@ -4,7 +4,7 @@
 
 - **全平台**：macOS（HVF）、Linux（KVM/TCG）、Windows（WHPX/TCG），源码同一套，`GOOS/GOARCH` 交叉编译通过；Linux/Windows 上“显示”直接打开内置 noVNC。
 - **便携**：单个 Go 二进制（前端和 noVNC 已内嵌）+ 可选 `config.json` + `start.sh`/`start.cmd` + `qemu/` 子目录；`install-qemu` 可把本机 QEMU 打包成不依赖 Homebrew 的目录，或从 URL 解压。
-- 默认只监听 `127.0.0.1:8787`；可用 `--listen 0.0.0.0:8787 --tls` 在局域网/路由器转发下使用，HTTP API、Web UI、noVNC WebSocket 全部同端口；启用 `--tls` 后同一端口也接受明文 HTTP，并自动以 308 跳转到对应的 `https://` 地址。
+- 默认只监听 `127.0.0.1:8787`，默认纯 HTTP；可用 `--listen 0.0.0.0:8787` 在局域网/路由器转发下直接通过 `http://<局域网IP>:8787` 访问，无需证书或自签；HTTP API、Web UI、noVNC WebSocket 全部同端口。旧的 `--tls`/`--tls-cert`/`--tls-key`/`--tls-host` 参数、`QM_TLS` 与 config 的 `tls` 字段仍可解析但已弃用，运行时忽略。
 - 单 Go 二进制；唯一第三方依赖是 WebSocket 库 `github.com/coder/websocket`，noVNC 1.7.0 静态资源直接内嵌。
 - 导入是**原地只读引用**：不复制现有磁盘，不修改 `.utm` 里的 `config.plist`。
 - QMP 与串口只绑 loopback；VNC/SSH 默认绑本机私有 IPv4（导入与新建默认开启局域网访问），可在设置里关闭、改为只绑 loopback（不会绑 `0.0.0.0`）。对外只应开放 8787，QEMU 的 VNC/SSH 端口不直接暴露。
@@ -16,23 +16,24 @@
 | 源码 | `/Volumes/data/code/ai/qemumanager/` |
 | 构建产物 | `<repo>/bin/qemu-manager`；六平台便携包在 `<repo>/dist/*.zip` |
 | 驱动 | `<repo>/drivers/`（9000c/9000x 内核与 initrd，大文件不入 git） |
-
-仓库目录：
-
-```
-cmd/ internal/ web/     源码（Go 单二进制，内嵌 UI 与 noVNC）
-drivers/                9000 机型内核、initrd、profiles
-scripts/ deploy/        构建/打包/安装脚本与 LaunchAgent 模板
-docs/                   design.md 设计、acceptance.md 验收清单、plan.md 实施拆分、migration.md 迁移记录
-task/                   历次任务计划
-bin/ dist/ tmp/         本机构建产物、发行包、临时文件（均不入 git）
-```
 | 安装后二进制 | `/Users/example/apps/tools/qemu-manager/bin/qemu-manager` |
 | 状态目录 | `~/Library/Application Support/QemuManager/`（`--data`） |
 | 新 VM 磁盘 | `/Volumes/data/qemu-manager/vms/<vm-id>/` |
 | 服务日志 | `~/Library/Logs/qemu-manager.log`、`~/Library/Logs/qemu-manager.err` |
 | LaunchAgent | `~/Library/LaunchAgents/com.qemumanager.app.plist` |
 | UTM 扫描根 | `/Volumes/data/utm`（`--utm-root`） |
+
+仓库目录：
+
+```
+cmd/ internal/ web/     源码（Go 单二进制，内嵌 UI 与 noVNC）
+drivers/                9000 机型内核、initrd、profiles
+guest-tools/            客户机工具盘：qemu-guest-agent / spice-vdagent 离线包与安装脚本
+scripts/ deploy/        构建/打包/安装脚本与 LaunchAgent 模板
+docs/                   design.md 设计、acceptance.md 验收清单、plan.md 实施拆分、migration.md 迁移记录
+task/                   历次任务计划
+bin/ dist/ tmp/         本机构建产物、发行包、临时文件（均不入 git）
+```
 
 状态目录内：
 
@@ -41,7 +42,7 @@ vms.json  vms.json.bak  token
 local-token                 # 本机管理口令（0600，删除虚拟机时使用）
 auth.json                   # PBKDF2 登录凭据（账号 + 密码哈希，0600）
 initial-password.txt        # 首次启动写入的账号/默认密码，改密后自动删除
-tls/cert.pem  tls/key.pem   # --tls 且未指定证书时自动生成的自签证书
+tls/cert.pem  tls/key.pem   # 旧版自签证书遗留文件（当前已移除 HTTPS，不再生成或使用）
 run/<vm-id>/qemu.pid  run/<vm-id>/qemu.log
 vars/<vm-id>.fd          # 只有缺 efi_vars 或格式异常时才新建
 ```
@@ -110,7 +111,7 @@ cd /Volumes/data/code/ai/qemumanager
   --qemu-img /opt/homebrew/bin/qemu-img
 ```
 
-`--manager-port 8899` 等价于 `--listen 127.0.0.1:8899`，不能与 `--listen`/`--addr` 同时使用。`--addr` 保留兼容，等同于 `--listen`。优先级：命令行 > 环境变量（`QM_LISTEN`/`QM_ADDR`、`QM_TLS`、`QM_STATE_DIR`、`QM_UTM_ROOT`、`QM_ISO_DIRS`、`QM_DRIVERS_DIR` 等）> `config.json` > 平台默认值。`--iso-dir` 可重复，覆盖默认 ISO 目录。
+`--manager-port 8899` 等价于 `--listen 127.0.0.1:8899`，不能与 `--listen`/`--addr` 同时使用。`--addr` 保留兼容，等同于 `--listen`。优先级：命令行 > 环境变量（`QM_LISTEN`/`QM_ADDR`、`QM_STATE_DIR`、`QM_UTM_ROOT`、`QM_ISO_DIRS`、`QM_DRIVERS_DIR` 等；`QM_TLS` 为已弃用兼容项，仍可设置但运行时忽略）> `config.json` > 平台默认值。`--iso-dir` 可重复，覆盖默认 ISO 目录。
 
 ## 3. 安装/停止 LaunchAgent
 
@@ -124,13 +125,13 @@ cd /Volumes/data/code/ai/qemumanager
 
 安装过程：写 `com.qemumanager.app.plist` → `launchctl bootout`（旧实例，未加载时忽略）→ `bootstrap gui/<uid>` → `enable` → `kickstart -k`。可重复执行。
 
-未显式指定监听地址时，`install-service` 按外部模式写入 `--listen 0.0.0.0:8787 --tls`。切回仅本机访问：
+未显式指定监听地址时，`install-service` 按外部模式写入 `--listen 0.0.0.0:8787`（纯 HTTP，无需 TLS）。切回仅本机访问：
 
 ```bash
 ./bin/qemu-manager install-service --listen 127.0.0.1:8787
 ```
 
-`--tls-cert`、`--tls-key`、`--tls-host` 会原样透传到 `ProgramArguments`；不提供证书时服务首次启动会在 `state/tls/` 生成自签证书。
+`--tls`、`--tls-cert`、`--tls-key`、`--tls-host` 为已弃用兼容参数：仍可解析但运行时忽略，不会写入 `ProgramArguments`；服务也不再生成或使用自签证书。
 
 预演，不写文件、不执行 launchctl：
 
@@ -182,9 +183,10 @@ stat -f '%m %z %N' '/Volumes/data/utm/2403-5902.utm/config.plist'
 
 ## 5. 日常操作
 
-- **列表/状态**：页面每 2 秒轮询；状态含 stopped/running/external/error。
+- **列表/状态**：页面每 2 秒轮询；状态含 stopped/running/external/error。左侧列表与右侧详情之间的分隔线可以左右拖动调整侧栏宽度（220–560px，双击恢复默认，宽度记在浏览器里；窄屏布局隐藏分隔线）。
+- **分组**：在虚拟机设置里填写或修改“分组”，保存后立即生效（运行中也能改），刷新页面后保持；侧栏按分组折叠显示（未分组的归入“未分组”），所有虚拟机都没有分组时保持原来的平铺列表。
 - **资源占用**：详情页“资源占用”卡是一张原生 canvas 折线图（CPU、磁盘读、磁盘写三条线，无第三方图表库），页面打开即随 2 秒轮询开始采集绘制；图上方的图例写着每条线的名称、当前值、峰值和单位。三块小图各自独立刻度：CPU 默认 0–100%，峰值超过 90.9% 时自动扩量程（例如峰值 120% 时量程到 132%）并画虚线 100% 参考线；磁盘读写按各自可见窗口的峰值自适应，空闲时量程下限 1 KiB/s。刻度带单位（B/s、KiB/s、MiB/s），横轴显示最近 5 分钟的时间刻度，最新点有圆点。CPU 是宿主 QEMU 进程口径，100% 表示占满一个核，多核可以超过 100%；磁盘数是 QEMU 块设备层的读写量。采样点只存在浏览器内存里（每台上限 2 万点，超过即丢最旧），不落任何持久化存储，刷新页面即清零；虚拟机停止后仍按 2 秒一条记录“无数据”断点，图表只画最近 5 分钟，超过 5 分钟没有数据就显示“最近 5 分钟无采样数据”，不会拿旧曲线冒充当前状态。内存只显示设定的“已分配”值，不显示客户机内部实际已用；网络流量不显示（原因见 §6）。
-- **启动/停止/重启/强制停止**：启动成功后不再自动拉起 TigerVNC / 控制台窗口，需要画面时手动点“显示”或“网页控制台”。停止先走 QMP `system_powerdown`，15 秒内未退出就升级到 `quit`、SIGTERM、SIGKILL；“强制停止”跳过等待立即走升级路径。自动分配的 VNC/SSH/串口在启动或重启前若被别的程序占用，会自动换到同段空闲端口、写回记录并在页面提示“原端口 → 新端口、占用者”；只有被管理器内另一台虚拟机占用的端口仍返回 409。
+- **启动/停止/重启/强制停止**：启动成功后不再自动拉起 TigerVNC / 控制台窗口，需要画面时手动点“显示”或“网页控制台”。停止先走 QMP `system_powerdown`，15 秒内未退出就升级到 `quit`、SIGTERM、SIGKILL；“强制停止”跳过等待立即走升级路径。VNC 与 SSH 端口分配后固定不变，只有手动修改才会变；启动或重启前若被别的程序占用，返回 409 并提示占用者，需要自己改端口。串口端口被占用时会自动换到同段空闲端口、写回记录并在页面提示“原端口 → 新端口、占用者”；被管理器内另一台虚拟机占用的端口始终返回 409。
 - **显示（仅 macOS 用本地 TigerVNC 窗口）**：点“显示”时若该地址已有 TigerVNC 窗口，不再开第二个，而是把原窗口置前；没有才启动：
 
   ```bash
@@ -192,15 +194,17 @@ stat -f '%m %z %N' '/Volumes/data/utm/2403-5902.utm/config.plist'
   ```
 
   VNC 端口是 5910-5999，对应显示号 `:10`-`:99`（QEMU 的 `-vnc <bind-host>:<port-5900>`）。`bind-host` 在允许局域网访问且探测到私有 IPv4 时为私有 IPv4，否则为 `127.0.0.1`。Linux/Windows 不启动本地 viewer，点“显示”直接在默认浏览器新标签页打开网页控制台 `/console/<id>`，不做窗口复用。
-- **网页控制台（noVNC）**：详情工具栏的“网页控制台”在 VM 运行时可用，新标签页打开 `/console/<id>`，实际页面是内嵌的 noVNC 1.7.0，通过同源 `/ws/vnc/<id>` 连接 QEMU VNC。无需本机装 TigerVNC，局域网/外网访问时只要 8787 可达即可；HTTPS 下自动使用 `wss`。VM 停止后 WS 断开，重连按钮可恢复。QEMU 以 `share=ignore` 启动，本机 TigerVNC 与网页控制台可同时连接互不踢线；同时开启 `lossy=on`，网页控制台的 Quality 滑块才会对频繁变化区域启用有损压缩以节省外网带宽。网页控制台带自动恢复：画面静默 12 秒会发一个 1 像素探针，6 秒没回应或渲染卡住超过 10 秒就自动重连（几秒内恢复），空闲 2 分钟还会整屏刷新一次修补残影——用于绕过 QEMU 11.1.x 的一个上游缺陷（VNC 显示切换时可能永久丢失某客户端的更新，见 `docs/design.md` §9.12；修复提交 `b444a702a8` 仅在 QEMU master，11.1.4 未含）。代理侧每 20 秒心跳一次，及时回收半开连接。
-- **连接地址**：概览卡显示 SSH/VNC 的 `host:port`，每行可一键复制，也可以直接在行内改端口（主机部分保持不变，只取冒号后的数字；留空或 0 表示自动分配）。保存后下一次启动生效，运行中的虚拟机也可以改。导入与新建默认开启“允许局域网访问”，显示本机私有 IPv4；关闭后为 `127.0.0.1`（可用 `QM_LAN_IP` 覆盖探测结果，探测不到私有 IPv4 时也退回 `127.0.0.1`）。
-- **客户机 IP**：详情页“网络”卡优先显示客户机自己上报的 IP（过滤回环与 IPv6 链路本地，IPv4 排前）。数据来自随启动接进客户机的 qemu-guest-agent 通道（`org.qemu.guest_agent.0` 串口）：macOS/Linux 是 unix socket（`qga-<id>.sock`，与 QMP socket 同目录，0600），Windows 是回环 TCP（端口 = VNC 端口 +2000，落在 7910-7999，与 QMP 的 6910-6999 不相交）。管理器每 5 秒查询一次并缓存，页面轮询只读缓存、不触发现查。客户机没装/没运行 `qemu-guest-agent` 时，管理器会从 QEMU 用户网络侧兜底：读取 QEMU 连接表里客户机发包的源地址，或通过 SSH 转发端口读到 `SSH-` banner 来验证默认 NAT 地址 `10.0.2.15`；这类 IP 标注“由 QEMU 用户网络探测得到，不是客户机代理上报的”，可能滞后，装好 agent 后自动以客户机自报为准。虚拟机刚启动的 90 秒内显示“正在探测客户机 IP…”，停止后不再探测；停止态/外部虚拟机/查询失败则不显示这一行。Windows 的 QGA 通道本轮只完成编译与跨平台静态检查，运行时未实测。
+- **网页控制台（noVNC）**：详情工具栏的“网页控制台”在 VM 运行时可用，新标签页打开 `/console/<id>`，实际页面是内嵌的 noVNC 1.7.0，通过同源 `/ws/vnc/<id>` 连接 QEMU VNC。无需本机装 TigerVNC，局域网/外网访问时只要 8787 可达即可；纯 HTTP 下 WebSocket 使用 `ws://`。VM 停止后 WS 断开，重连按钮可恢复。QEMU 以 `share=ignore` 启动，本机 TigerVNC 与网页控制台可同时连接互不踢线；同时开启 `lossy=on`，网页控制台的 Quality 滑块才会对频繁变化区域启用有损压缩以节省外网带宽。网页控制台带自动恢复：画面静默 12 秒会发一个 1 像素探针，6 秒没回应或渲染卡住超过 10 秒就自动重连（几秒内恢复），空闲 2 分钟还会整屏刷新一次修补残影——用于绕过 QEMU 11.1.x 的一个上游缺陷（VNC 显示切换时可能永久丢失某客户端的更新，见 `docs/design.md` §9.12；修复提交 `b444a702a8` 仅在 QEMU master，11.1.4 未含）。代理侧每 20 秒心跳一次，及时回收半开连接。
+- **连接地址**：概览卡显示 SSH/VNC 的 `host:port`，每行可一键复制，也可以直接在行内改端口（主机部分保持不变，只取冒号后的数字；端口固定不变，只有手动改才变）。保存后下一次启动生效，运行中的虚拟机也可以改。导入与新建默认开启“允许局域网访问”，显示本机私有 IPv4；关闭后为 `127.0.0.1`（可用 `QM_LAN_IP` 覆盖探测结果，探测不到私有 IPv4 时也退回 `127.0.0.1`）。
+- **客户机 IP**：详情页“网络”卡优先显示客户机自己上报的 IP（过滤回环与 IPv6 链路本地，IPv4 排前）。数据来自随启动接进客户机的 qemu-guest-agent 通道（`org.qemu.guest_agent.0` 串口）：macOS/Linux 是 unix socket（`qga-<id>.sock`，与 QMP socket 同目录，0600），Windows 是回环 TCP（端口 = VNC 端口 +2000，落在 7910-7999，与 QMP 的 6910-6999 不相交）。管理器每 5 秒查询一次并缓存，页面轮询只读缓存、不触发现查。客户机没装/没运行 `qemu-guest-agent` 时：桥接模式的虚拟机由宿主机 ARP 表按 MAC 解析局域网 IP（状态 `arp`，user NAT 不走 ARP）；user NAT 则由管理器从 QEMU 用户网络侧兜底：读取 QEMU 连接表里客户机发包的源地址，或通过 SSH 转发端口读到 `SSH-` banner 来验证默认 NAT 地址 `10.0.2.15`；这类 IP 标注“由 QEMU 用户网络探测得到，不是客户机代理上报的”，可能滞后，装好 agent 后自动以客户机自报为准。虚拟机刚启动的 90 秒内显示“正在探测客户机 IP…”，停止后不再探测；停止态/外部虚拟机/查询失败则不显示这一行。Windows 的 QGA 通道本轮只完成编译与跨平台静态检查，运行时未实测。
 - **文本剪贴板**：通过 SPICE agent 实现，宿主机侧已固定加 `qemu-vdagent`；客户机必须安装并运行 `spice-vdagent`。工具栏“剪贴板”会给出各系统安装命令；文件传输暂不支持。未安装时 noVNC 仍可显示画面和键鼠，只是文本剪贴板不同步。详情里的状态分四种：`open`（客户机打开了剪贴板端口，通常是代理在运行，但 UEFI 固件也可能打开它，不能证明代理一定在运行）、`agent_missing`（虚拟机在运行、查询成功但端口没被打开，可确定客户机没有运行代理）、`unknown`（没有 QMP 通道或查询失败）、`stopped`（虚拟机未运行）。`open` 时能否真的复制粘贴，请在网页控制台里试一次。
 - **局域网访问**：设置 → 网络里的“允许局域网访问 VNC/SSH”只影响下一次启动。VNC 没有密码，`-vnc` 只绑私有 IPv4，不会绑 `0.0.0.0`，请只在可信局域网开启。
-- **设置**：常规设置仅停止时可改；连接地址卡里的 VNC/SSH 端口可随时改，运行中修改只影响下一次启动。内存/vCPU/CPU 型号/加速器/分辨率/VNC/SSH 端口/输入设备都是下拉选择，另有“自定义”选项保留已有值。端口下拉默认选“自动分配（当前 N）”，此时启动遇到外部占用会自动换端口；手动选定具体端口后该端口固定不变，被占用会返回 409 并提示占用者，需要自己改。导入 VM 的端口修改保存在 `vms.json` 的 overrides 中，不回写 UTM；可“恢复 UTM 默认”（端口会回到自动分配，但保留当前端口号）。
+- **设置**：常规设置仅停止时可改（备注和分组随时可改）；连接地址卡里的 VNC/SSH 端口可随时改，运行中修改只影响下一次启动。内存/vCPU/CPU 型号/加速器/分辨率/VNC/SSH 端口/输入设备都是下拉选择，另有“自定义”选项保留已有值。端口下拉默认选中当前端口（分配后固定不变，只有手动改才变），启动遇到外部占用会返回 409 并提示占用者，需要自己改。导入 VM 的端口修改保存在 `vms.json` 的 overrides 中，不回写 UTM；可“恢复 UTM 默认”（保留当前端口号和分组）。
 - **备注**：编辑弹窗可按行维护备注，通过 `PATCH /api/vms/{id}` 的 `notes` 字段整表替换（不传=不改、空数组=清空）；每行去掉首尾空白、跳过空行，最多 20 条、单条 ≤200 字、合计 ≤2000 字，超限返回 400。运行中也可改（和端口一样只改记录，不影响正在运行的虚拟机）；导入 UTM 时留下的迁移说明（如“Shared 已映射为 user NAT”）也在同一份备注里，可自由增删。
 - **允许启动（解除禁用）**：导入时检测到设备可能不受支持（TPM、非 virtio-gpu 显示）的虚拟机会被“禁用启动”，列表与详情副标题显示“已禁用启动”和原因。详情页对停止中的禁用虚拟机提供“允许启动”按钮：弹窗列明原禁用原因并提示风险，确认后清除禁用（只解除不加深，没有“设为禁用”入口）；成功后启动按钮恢复可用。导入时的自动判定保留，“恢复 UTM 默认”会重新计算禁用状态。
 - **新建**：机型、内存、vCPU、磁盘容量、磁盘总线（virtio/NVMe）、VNC、网络（user NAT/桥接/无网卡）、ISO 目录与镜像、SSH 客户机端口、局域网访问均为下拉/预设；默认 2048 MiB、2 vCPU、40 GiB qcow2、UEFI、user NAT + SSH 转发。磁盘位于 `VMS_DIR/<id>/`。
+- **新增硬盘/网卡**：设置 → 磁盘可新增一块 1-2048 GiB 的 qcow2 硬盘（接口 virtio 或 nvme，文件名为 `data-N.qcow2`，不覆盖已有磁盘）；设置 → 网络可新增 user 或 bridged 网卡并删除额外网卡（自动生成不冲突的 `52:54:00:xx:xx:xx` MAC）。两者都只在虚拟机停止时允许，运行中返回 409；同一虚拟机最多一块桥接网卡（socket_vmnet 一次只能提供一条桥接通道）。额外网卡不支持端口转发，SSH 转发仍只属于主网卡。
+- **远程 VMware 准备信息**：`GET /api/remotes/setup-info` 返回本机 `~/.ssh/*.pub` 公钥候选、两个自动上传脚本（`qm_vm_probe.ps1`、`qm_vm_op.ps1`）的下载地址与用途，以及 Windows 主机准备步骤；`GET /api/remotes/scripts/{name}` 只允许下载这两个脚本，未知名称返回 404。
 - **选 ISO**：创建对话框可直接扫描任意 ISO 目录（`GET /api/isos?root=`），也可手填路径；ISO 作为只读 CD，`bootindex=0`，数据盘 `bootindex=1`。
 - **9000 机型**：机型下拉选“华为 9000C / 麒麟 2403”或“华为 9000X / UOS 1070”，自动带内核、initrd、安装(live)命令行、`virt,highmem=on`、NVMe/virtio 磁盘、对应网卡与 pci-serial；选择 ISO 即可装，装好后可在高级设置改运行模式。驱动缺失时下拉会标注并拒绝创建。
 - **删除**：只有本机（浏览器通过 `127.0.0.1`/`localhost` 访问）才能删除虚拟机，并且要在删除弹窗里输入本机管理口令。口令是状态目录里 `local-token` 文件的内容（0600），在本机终端执行 `qemu-manager local-token --data <状态目录>` 获取；勾选“在本浏览器记住”后下次会自动带出。经隧道、反向代理或虚拟机内程序转发进来的请求会被拒绝（403 `delete_forbidden`），也不显示删除按钮。所有来源都可勾选“同时删除虚拟机磁盘”：新建 VM 删除其管理器磁盘目录；UTM 导入 VM 删除整个 bundle 目录（删除前校验全部磁盘路径都在 bundle 内，任一在外即整体拒绝，400 `disk_path_guard`）；便携导入 VM 只逐个删除引用的磁盘文件（目录保留）。不勾选时只移除管理器记录。
@@ -215,16 +219,29 @@ stat -f '%m %z %N' '/Volumes/data/utm/2403-5902.utm/config.plist'
 - VirtIO / NVMe / USB 磁盘与 CD；只读盘/CD。
 - user NAT（默认）、macOS 桥接（socket_vmnet）、SSH hostfwd（回环 + 可选局域网双绑定）、串口 TCP server、RNG、balloon、virtio/USB 输入（USB 仅 tablet+keyboard）。
 - 文本剪贴板（`qemu-vdagent` + 客户机 `spice-vdagent`）。
-- 网页内 noVNC 控制台（8787 同端口 WebSocket 代理，HTTPS 下自动 `wss`）。
-- 单端口外部访问：自签 HTTPS + 登录密码 + cookie 会话，回环访问免登录。
+- 网页内 noVNC 控制台（8787 同端口 WebSocket 代理，纯 HTTP 下使用 `ws://`）。
+- 单端口外部访问：纯 HTTP + 登录密码 + cookie 会话，回环访问免登录，无需证书。
 - HVF、KVM、WHPX 与 TCG（按平台自动选择；UTM 的 `Hypervisor=false` 仍用 TCG）。
 - macOS/Linux/Windows 三平台源码与交叉编译；Linux/Windows 的“显示”直接打开内置 noVNC。
 - 机型 profile：9000C（NVMe/麒麟 2403）与 9000X（virtio/UOS 1070），预编译内核/initrd 随发行包携带。
 - 任意目录扫描：`*.utm` 与便携 `vm.json`。
+- 远程 VMware 虚拟机（Windows 主机，经 SSH 接入）：同步列表、启动/停止/重启、运行状态与磁盘占用（每 30 秒后台刷新），详见下文「远程 VMware 主机（Windows）」。
 - 多 VM 并发、端口统一分配、磁盘占用检测、UTM 运行中同盘启动拒绝。
 - 运行中虚拟机的资源占用折线图：宿主进程 CPU 占用 + QMP 磁盘读写速率，仅内存缓冲不持久化（内存已用与网络流量不提供，见下）。
-- 客户机 IP 显示：QGA 通道 + QEMU 用户网络兜底 + 每 5 秒查询缓存（装 `qemu-guest-agent` 时最准确；未装时尝试从 QEMU 网络侧探测；Windows 通道运行时未实测）。
+- 客户机 IP 显示：QGA 通道 + QEMU 用户网络兜底（桥接虚拟机为宿主机 ARP 表按 MAC 解析）+ 每 5 秒查询缓存（装 `qemu-guest-agent` 时最准确；未装时尝试从 QEMU 网络侧或 ARP 表探测；Windows 通道运行时未实测）。
 - 管理器重启接管已有 QEMU（PID + 命令行 + QMP 校验；Windows 缺 `ps` 时不做接管）。
+
+### 远程 VMware 主机（Windows）
+
+管理器可以通过 SSH 接入一台运行 VMware Workstation 的 Windows 主机，把上面的虚拟机列表同步到左侧列表（带「远程」标记），并支持启动/停止/重启、查看运行状态与磁盘占用（每 30 秒后台刷新，页面打开时也会刷新）。远程虚拟机的磁盘留在 Windows 主机上，不会复制或改动。
+
+准备 Windows 主机：
+
+1. 启用 OpenSSH 服务器，并在防火墙放行 SSH 端口（默认 22）。
+2. 把本机 `~/.ssh/*.pub` 公钥加入 Windows：管理员账户写入 `C:\ProgramData\ssh\administrators_authorized_keys`，普通用户写入 `C:\Users\<用户名>\.ssh\authorized_keys`。
+3. 确认已安装 VMware Workstation，`vmrun` 可用（常见路径 `C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe`）。
+
+在管理器页面点「同步 VMware」，按弹出页填写主机地址、SSH 端口和用户名；`qm_vm_probe.ps1`、`qm_vm_op.ps1` 两个脚本在同步时自动上传到 Windows 用户目录，无需手工安装。启动/停止前会先检测主机的 22 端口连通性，不通则拒绝并给出中文提示；远程虚拟机在 vmx 里开启 VNC（`RemoteDisplay.vnc`）时，网页控制台经服务端转发直接连接远程 VNC 端口。删除远程虚拟机只移出本地列表，不触碰远程磁盘。
 
 ### macOS 本地网络权限（user NAT 访问局域网）
 
@@ -247,7 +264,7 @@ macOS 15 起，LaunchAgent 启动的第三方 QEMU 访问局域网会被“本�
 
 1. 运行 `scripts/enable-bridged-network.sh en0`（把 `en0` 换成实际网卡）；脚本用 Homebrew 安装 `socket_vmnet`，写一个 root launchd 服务并启动。需要输入 sudo 密码。
 2. 在虚拟机“设置 → 网络 → 模式”选“桥接”，保存后启动；客户机通过 macOS vmnet 的 DHCP 获取 `en0` 所在局域网的 IP。
-3. 桥接模式不使用 hostfwd：SSH 直接连客户机 `IP:22`，VNC 仍走宿主机端口；客户机 IP 由 qemu-guest-agent 上报，未装 agent 时详情页会显示“等待客户机 IP”。
+3. 桥接模式不使用 hostfwd：SSH 直接连客户机 `IP:22`，VNC 仍走宿主机端口；客户机 IP 优先由 qemu-guest-agent 上报，未装 agent 时由宿主机 ARP 表按 MAC 解析（状态 `arp`，详情页显示解析到的局域网 IP）；ARP 表未命中时宿主机会发一次广播 ping 让局域网设备进入 ARP 缓存（≥10 秒节流）再按 MAC 匹配。
 4. 可配置项：`bridge_if`（默认 `en0`）、`socket_vmnet_client`、`socket_vmnet_socket`；环境变量 `QM_BRIDGE_IF`、`QM_SOCKET_VMNET_CLIENT`、`QM_SOCKET_VMNET_SOCKET`。
 5. 为什么不用 QEMU 自带 `-netdev vmnet-bridged`：它需要 Apple 限制性 entitlement `com.apple.vm.networking`，ad-hoc 签名拿不到；socket_vmnet 用 root 守护进程绕开这一点，QEMU 本身仍以普通用户运行。管理器不会自动提权或安装守护进程，缺失时启动前会报错并提示安装脚本。
 
@@ -270,40 +287,35 @@ macOS 15 起，LaunchAgent 启动的第三方 QEMU 访问局域网会被“本�
 
 | 用途 | 范围/默认 | 说明 |
 |---|---|---|
-| 管理器 HTTP/HTTPS | `127.0.0.1:8787` 或 `0.0.0.0:8787` | 默认仅本机；外部模式必须 `--tls`，同端口承载 UI/API/noVNC WS |
+| 管理器 HTTP | `127.0.0.1:8787` 或 `0.0.0.0:8787` | 默认仅本机、纯 HTTP；外部模式直接 `--listen 0.0.0.0:8787` 即可（无需 TLS），同端口承载 UI/API/noVNC WS |
 | VNC | `5910-5999` | 默认（允许局域网访问）绑私有 IPv4；关闭或探测不到私有 IPv4 时绑 `127.0.0.1`，显示号 = 端口-5900 |
 | SSH hostfwd | `2200-2299` | 同一端口同时转发到回环与可选私有 IPv4 |
 | 串口 | `4400-4499` | TCP server，loopback |
 | QGA 客户机代理通道 | Windows：回环 TCP `VNC 端口+2000`（7910-7999；QMP 用 +1000，6910-6999，两段不相交） | macOS/Linux 为 unix socket `qga-<id>.sock`，不占 TCP 端口；宿主侧查客户机 IP 用 |
 | 保留 | `2222, 5901, 5902, 4320-4329` | 避让 UTM 默认端口 |
 
-端口冲突时 API 返回 `port_in_use`/`port_reserved`。自动分配的端口由管理器在启动/重启前按 QEMU 实际绑定地址（回环 + 可选局域网 IPv4）探测，被外部程序占用就换同段空闲端口并写回记录；手动指定的端口不会自动改，409 文案与 details 会带占用者（`holder`、`pinned=true`）。被管理器内另一台虚拟机占用的端口始终 409，不会被抢。
+端口冲突时 API 返回 `port_in_use`/`port_reserved`。VNC/SSH 端口分配后固定不变，启动/重启前按 QEMU 实际绑定地址（回环 + 可选局域网 IPv4）探测，被外部程序占用返回 409（文案与 details 带占用者 `holder`、`pinned=true`），只有手动改端口才会变；串口端口被占用时自动换同段空闲端口。被管理器内另一台虚拟机占用的端口始终 409，不会被抢。
 
-## 8. 外部访问（8787 + TLS + 登录）
+## 8. 外部访问（8787 纯 HTTP + 登录）
 
 目标拓扑：路由器只把 TCP 8787 转发到 `192.168.1.51:8787`，QEMU 的 VNC/SSH 端口不对外。
 
 ```bash
-# 前台外部模式（首次启动写入默认登录凭据与自签证书）
+# 前台外部模式（纯 HTTP；首次启动写入默认登录凭据）
 ./bin/qemu-manager serve \
-  --listen 0.0.0.0:8787 --tls \
+  --listen 0.0.0.0:8787 \
   --data "$HOME/Library/Application Support/QemuManager" \
   --utm-root /Volumes/data/utm
-
-# 指定域名 SAN（浏览器地址栏使用域名时），可重复或逗号分隔
-./bin/qemu-manager serve --listen 0.0.0.0:8787 --tls --tls-host qm.example.com
-
-# 已有证书
-./bin/qemu-manager serve --listen 0.0.0.0:8787 --tls \
-  --tls-cert /path/cert.pem --tls-key /path/key.pem
 ```
 
-启用 `--tls` 后同一监听端口同时接受 HTTPS 与明文 HTTP：直接访问 `http://192.168.1.51:8787` 会收到 `308 Permanent Redirect`，跳转到保留主机、端口、路径与查询参数的 `https://192.168.1.51:8787/...`，明文请求不会进入登录、API、静态页或 WebSocket 处理；原有 HTTPS/HTTP/2 与 noVNC WebSocket 行为不变。
+服务始终提供纯 HTTP：局域网设备直接访问 `http://192.168.1.51:8787`（换成实际局域网 IP），无需证书或自签，也不会再收到 308 跳转到 `https://`。登录密码、cookie 会话、写 token 与同源校验仍然生效。
+
+旧的 `--tls`/`--tls-cert`/`--tls-key`/`--tls-host` 参数、环境变量 `QM_TLS`、config.json 里的 `tls`/`tls_cert`/`tls_key`/`tls_hosts` 字段为已弃用兼容项：仍可解析/加载，旧配置里的 `tls: true` 或旧 plist 里的 `--tls` 能照常启动，但运行时忽略 TLS 并以纯 HTTP 服务（启动日志会打一条警告）。如果浏览器缓存过旧版的 HSTS，可能仍会自动跳转 `https://`，清理该站点的 HSTS 记录或换用新端口/主机名访问即可。
 
 首次启动后：
 
 1. 默认账号 `admin`，默认密码 `changeme-please`；同样内容以两行写入 `state/initial-password.txt`（0600），服务日志只打印文件路径。
-2. 浏览器打开 `https://192.168.1.51:8787/login`，输入账号 `admin` 和默认密码；自签证书会警告一次，确认继续。
+2. 浏览器打开 `http://192.168.1.51:8787/login`，输入账号 `admin` 和默认密码。
 3. 支持多台设备/多个浏览器同时登录，各自持有独立会话；退出其中一个不影响其它会话。
 4. 首次登录后建议立即改密，并删除明文初始凭据文件：
 
@@ -317,31 +329,31 @@ macOS 15 起，LaunchAgent 启动的第三方 QEMU 访问局域网会被“本�
 也可以首次用环境变量初始化，避免生成密码文件：
 
 ```bash
-QM_PASSWORD='建议至少8位的密码' ./bin/qemu-manager serve --listen 0.0.0.0:8787 --tls
+QM_PASSWORD='建议至少8位的密码' ./bin/qemu-manager serve --listen 0.0.0.0:8787
 ```
 
 登录与会话规则：
 
 - 账号默认 `admin`，可在 `auth.json` 里看到当前账号名；`set-password` 只改密码，不改账号。
-- 会话 cookie `qm_session`：HttpOnly、SameSite=Strict、TLS 下 Secure、路径 `/`、12 小时过期；服务重启后全部失效。
+- 会话 cookie `qm_session_v2`：HttpOnly、SameSite=Strict、路径 `/`、12 小时过期；当前纯 HTTP 服务不设置 Secure（否则浏览器不会在 HTTP 下回传）；服务重启后全部失效。
 - 同一账号允许多端同时登录：每次登录发独立随机 token，互不顶替；`set-password` 才会清空全部会话。
 - 同一来源 IP 连续 5 次账号或密码错误锁定 5 分钟。
-- 回环访问（TCP 来源是 loopback **且** Host 是 `127.0.0.1`/`localhost`/`[::1]`）免登录；用 `https://192.168.1.51:8787` 访问即使在本机也必须登录。
-- 非回环监听必须 `--tls`，否则启动报错；回环模式可继续用 `http://127.0.0.1:8787`。
+- 回环访问（TCP 来源是 loopback **且** Host 是 `127.0.0.1`/`localhost`/`[::1]`）免登录；用 `http://192.168.1.51:8787` 访问即使在本机也必须登录。
+- 非回环监听不需要 TLS，配置校验默认允许；回环模式继续用 `http://127.0.0.1:8787`。
 - 外部模式下 Host 允许任意非空值（便于直接用域名访问），但 `Origin` 必须与请求 Host 同源；写接口仍要求 `X-QM-Token`。
-- 自签证书默认 10 年，SAN 含 `localhost`、主机名、`127.0.0.1`、`::1`、`LANIP` 与所有私有 IPv4。
+- 服务已移除 HTTPS 与自签证书；旧版的 `--tls-cert`/`--tls-key`/`--tls-host` 与 config 中 tls 相关字段仍被解析/校验但不生效。
 
 ## 9. 安全模型
 
-- 默认管理面只绑 `127.0.0.1`；外部模式必须 `--listen <非回环> --tls`，配置层拒绝非回环的明文监听。
+- 默认管理面只绑 `127.0.0.1`；外部模式用 `--listen <非回环>` 直接提供纯 HTTP（无需 TLS），配置层允许非回环监听；访问控制依赖登录密码 + 会话 + 写 token。
 - VNC/SSH 默认（导入与新建默认开启局域网访问）绑本机私有 IPv4，关闭后只绑回环（不绑 `0.0.0.0`）。VNC 无密码，但外部访问只经过 8787 的 noVNC WebSocket（需登录会话），不要另行转发 5910-5999/2200-2299。
 - 首次启动生成 64 位十六进制 token，存 `~/Library/Application Support/QemuManager/token`（0600），只注入 `GET /` 的 meta；登录密码用 PBKDF2-HMAC-SHA256（210000 次）存 `auth.json`（0600），账号名同文件保存。
-- 写请求必须带 `X-QM-Token`，服务端常量时间比较；登录态用内存会话 + `qm_session` cookie（HttpOnly/SameSite=Strict/TLS 下 Secure）；多端会话彼此独立。
+- 写请求必须带 `X-QM-Token`，服务端常量时间比较；登录态用内存会话 + `qm_session_v2` cookie（HttpOnly/SameSite=Strict，纯 HTTP 下不设 Secure）；多端会话彼此独立。
 - 删除额外要求“本机来源 + 本机管理口令”：`DELETE /api/vms/{id}` 必须同时满足回环来源/Host 判定，并带 `X-QM-Local-Token`（状态目录 `local-token`，32 字节随机数，0600，仅 `qemu-manager local-token` 可从本机读取）。口令不出现在任何 HTTP 响应、页面、URL 或日志里，比较用常量时间；两项任一不满足一律 403 `delete_forbidden`。`delete_disks=1` 时按来源删盘：`new` 删除管理器磁盘目录；`utm` 校验全部磁盘路径都在 bundle 内后删除整个 bundle 目录（越界或目录缺失 → 400 `disk_path_guard`）；`portable` 逐个删除引用的磁盘文件（文件已缺失跳过，不删目录）。
 - `Origin` 必须同源；回环模式 Host 只接受 `127.0.0.1:<port>` 与 `localhost:<port>`，外部模式允许任意非空 Host（配合域名访问）。无 CORS。
-- TLS 下发送 `Strict-Transport-Security: max-age=31536000`；CSP 默认严格，只有 `/novnc/` 为 noVNC 放宽 `unsafe-inline` 与 `ws:`/`wss:`。登录页单独用 `Referrer-Policy: same-origin`（其余路由 `no-referrer`），否则 Chrome/Edge 的表单 POST 会发 `Origin: null` 被同源校验拒绝。
+- 纯 HTTP 服务不发送 `Strict-Transport-Security`；CSP 默认严格，只有 `/novnc/` 为 noVNC 放宽 `unsafe-inline` 与 `ws:`/`wss:`。登录页单独用 `Referrer-Policy: same-origin`（其余路由 `no-referrer`），否则 Chrome/Edge 的表单 POST 会发 `Origin: null` 被同源校验拒绝。
 - 所有外部命令走 argv，不经过 shell；ExtraArgs 只允许 `-device` 且拒绝管理器自管设备。
-- 自签证书只提供加密，浏览器首次会警告；公网长期使用建议用自己的域名证书（`--tls-cert/--tls-key`）替代自签证书。本服务按 TLS 终止点设计，若前面再加反向代理，需由代理改写 Host/Origin 并通过回环转发，否则同源校验会拒绝。本模型不防同用户恶意进程（它们本来就能读 token、auth.json 和状态目录）。
+- 服务当前为纯 HTTP，请只在可信局域网或受信网络中直接暴露 8787；如需加密应在前置反向代理终止 HTTPS。若前面有反向代理，需由代理改写 Host/Origin 并通过回环转发，否则同源校验会拒绝。本模型不防同用户恶意进程（它们本来就能读 token、auth.json 和状态目录）。
 
 ## 10. 排障
 
@@ -361,8 +373,8 @@ QM_PASSWORD='建议至少8位的密码' ./bin/qemu-manager serve --listen 0.0.0.
 | 删了 token | 停止服务后删除 `state/token`，下次启动自动生成；页面刷新即可。 |
 | 外部访问被重定向到 `/login` | 属预期：只有回环来源 + 回环 Host 免登录。用 `127.0.0.1:8787` 本机打开，或登录后继续。 |
 | 忘记登录密码 | 停服务后删除 `state/auth.json`，重启恢复默认账号 `admin` / 默认密码 `changeme-please`；或直接 `printf 'new-password\n' \| qemu-manager set-password --data ...` 覆盖（保留账号名）。 |
-| 启动报“非回环监听必须启用 TLS” | 加 `--tls`，或改回 `--listen 127.0.0.1:8787`。 |
-| 浏览器证书警告 | 自签证书的正常现象；确认域名/IP 后继续。需要无警告时用 `--tls-cert/--tls-key` 提供受信任证书。 |
+| 启动日志提示忽略 TLS | 属预期：HTTPS 已移除，旧配置 `tls: true` 或旧 plist 的 `--tls` 仅保留兼容解析，服务按纯 HTTP 启动。 |
+| 浏览器仍自动跳到 `https://` | 多为旧版 HSTS 缓存；清理该站点的 HSTS 记录，或换用新端口/主机名访问（当前服务不发送 HSTS，也不做 308 跳转）。 |
 | noVNC 黑屏/连不上 | 确认 VM 处于 running 且 VNC 端口已分配；看服务日志里的 `vnc websocket closed reason` 与 `run/<id>/qemu.log`。剪贴板不同步是客户机缺 `spice-vdagent`，不影响画面。 |
 
 注意：UTM 与 manager 不能同时打开同一 qcow2。管理器不会自动停止 UTM，也不会在退出时杀 VM；并发保护依赖 lsof/QEMU 镜像锁，最稳妥仍是先停 UTM 再在页面启动。
@@ -370,10 +382,10 @@ QM_PASSWORD='建议至少8位的密码' ./bin/qemu-manager serve --listen 0.0.0.
 ## 11. CLI 速查
 
 ```bash
-qemu-manager serve [--config config.json] [--listen ...] [--tls ...] [--data ...]
+qemu-manager serve [--config config.json] [--listen ...] [--data ...]   # 默认纯 HTTP；--tls/--tls-cert/--tls-key/--tls-host 已弃用，仅兼容解析
 qemu-manager dry-run --vm <id> [--json] [--data ...]
 qemu-manager dry-run --utm /path/to/vm.utm [--json]
-qemu-manager install-service [--dry-run] [--bin <path>] [--listen ...] [--tls ...] [--skip-local-network]
+qemu-manager install-service [--dry-run] [--bin <path>] [--listen ...] [--skip-local-network]   # 旧 --tls 参数仍可传但被忽略，不再写入 plist
 qemu-manager uninstall-service [--dry-run]
 printf 'new-password\n' | qemu-manager set-password [--data <state-dir>]
 qemu-manager local-token [--data <state-dir>]   # 打印本机管理口令（删除 VM 用）
@@ -421,4 +433,4 @@ bash -n scripts/*.sh
 
 完整端到端验收（UTM 手动停止/恢复、导入、启停、改内存、新建/删除、hash 不变、LaunchAgent）见 `docs/acceptance.md`（设计与实施拆分在 `docs/design.md`、`docs/plan.md`）。编码阶段不会真实执行 `install-service`/`uninstall-service`，也不会启动 QEMU。
 
-代码结构：`cmd/qemu-manager`（CLI/install-qemu/服务安装）、`internal/config`（配置/平台路径/config.json/token）、`internal/auth`（PBKDF2 密码/会话/限速）、`internal/tlsutil`（自签证书）、`internal/utm`（plist 解析/归一）、`internal/store`（vms.json）、`internal/qemu`（argv/进程/QMP/端口/锁，含 Windows 进程与 QMP TCP）、`internal/app`（编排/扫描/便携导入/机型 profile/剪贴板）、`internal/api`（HTTP/静态页/noVNC/WS 代理）、`internal/launchd`（LaunchAgent）、`web`（内嵌 UI 与 noVNC）、`drivers`（9000 机型内核/initrd/profiles）、`deploy`（plist 模板）、`scripts`（构建/打包/驱动复制）。
+代码结构：`cmd/qemu-manager`（CLI/install-qemu/服务安装）、`internal/config`（配置/平台路径/config.json/token）、`internal/auth`（PBKDF2 密码/会话/限速）、`internal/utm`（plist 解析/归一）、`internal/store`（vms.json）、`internal/qemu`（argv/进程/QMP/端口/锁，含 Windows 进程与 QMP TCP）、`internal/app`（编排/扫描/便携导入/机型 profile/剪贴板）、`internal/api`（HTTP/静态页/noVNC/WS 代理）、`internal/launchd`（LaunchAgent）、`web`（内嵌 UI 与 noVNC）、`drivers`（9000 机型内核/initrd/profiles）、`deploy`（plist 模板）、`scripts`（构建/打包/驱动复制）。

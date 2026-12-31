@@ -20,7 +20,7 @@ import (
 )
 
 // Version is the manager version reported by the CLI and /api/health.
-const Version = "0.2.4"
+const Version = "0.2.5"
 
 // Range is an inclusive TCP port range.
 type Range struct {
@@ -45,16 +45,19 @@ type Ports struct {
 type Config struct {
 	Version string
 
-	// ListenAddr is the canonical HTTP listen address. Loopback (127.0.0.1 or
-	// ::1) keeps local-only mode; any other host requires TLS.
+	// ListenAddr is the canonical HTTP listen address. Defaults to
+	// 127.0.0.1:8787; non-loopback hosts (e.g. 0.0.0.0:8787) are allowed and
+	// serve plain HTTP without certificates.
 	ListenAddr string
 
-	// Addr is the pre-TLS alias of ListenAddr, kept for callers that still read
+	// Addr is the legacy alias of ListenAddr, kept for callers that still read
 	// it. Load and Default keep both fields in sync.
 	Addr string
 
-	// TLS enables HTTPS on ListenAddr. TLSCert/TLSKey are optional: when both
-	// are empty the manager generates a self-signed certificate under StateDir.
+	// TLS, TLSCert, TLSKey and TLSHosts are deprecated compatibility fields.
+	// They are still parsed from old flags/env/config.json and their syntax is
+	// validated so old configs load, but the server always serves plain HTTP
+	// and ignores them at runtime.
 	TLS      bool
 	TLSCert  string
 	TLSKey   string
@@ -234,6 +237,9 @@ func Load(args []string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	// 显式配置了 utm_root（文件 / 环境变量 / 参数任一）时不再做默认目录探测：
+	// 探测会读 App Store 版 UTM 的容器目录并触发 TCC「访问其他 App 的数据」弹窗。
+	explicitUTM := false
 	configPath, explicitConfig, err := resolveConfigPath(args, cfg)
 	if err != nil {
 		return Config{}, err
@@ -243,12 +249,18 @@ func Load(args []string) (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
+		if strings.TrimSpace(fc.UTMRoot) != "" {
+			explicitUTM = true
+		}
 		if err := applyFile(&cfg, fc); err != nil {
 			return Config{}, fmt.Errorf("%s: %w", configPath, err)
 		}
 		cfg.ConfigFile = configPath
 	} else if explicitConfig {
 		return Config{}, fmt.Errorf("未找到配置文件")
+	}
+	if strings.TrimSpace(os.Getenv("QM_UTM_ROOT")) != "" {
+		explicitUTM = true
 	}
 	if err := applyEnv(&cfg); err != nil {
 		return Config{}, err
@@ -277,10 +289,10 @@ func Load(args []string) (Config, error) {
 	)
 	fs.StringVar(&addr, "addr", "", "listen address (alias of --listen)")
 	fs.StringVar(&listenAddr, "listen", "", "listen address, e.g. 0.0.0.0:8787")
-	fs.BoolVar(&tlsEnabled, "tls", false, "serve HTTPS")
-	fs.StringVar(&tlsCert, "tls-cert", "", "TLS certificate path")
-	fs.StringVar(&tlsKey, "tls-key", "", "TLS private key path")
-	fs.Var(&tlsHosts, "tls-host", "extra DNS SAN for the generated certificate (repeatable)")
+	fs.BoolVar(&tlsEnabled, "tls", false, "deprecated: ignored, server always serves plain HTTP")
+	fs.StringVar(&tlsCert, "tls-cert", "", "deprecated TLS certificate path (ignored)")
+	fs.StringVar(&tlsKey, "tls-key", "", "deprecated TLS private key path (ignored)")
+	fs.Var(&tlsHosts, "tls-host", "deprecated extra DNS SAN for old certificates (ignored)")
 	fs.StringVar(&data, "data", "", "state directory (alias of --state-dir)")
 	fs.StringVar(&stateDir, "state-dir", "", "state directory")
 	fs.StringVar(&vmsDir, "vms-dir", "", "directory for new VM disks")
@@ -340,6 +352,7 @@ func Load(args []string) (Config, error) {
 	}
 	if set["utm-root"] {
 		cfg.UTMRoot = utmRoot
+		explicitUTM = true
 	}
 	if set["qemu-bin"] {
 		cfg.QEMUBin = qemuBin
@@ -388,6 +401,14 @@ func Load(args []string) (Config, error) {
 	}
 	if set["startup-timeout"] {
 		cfg.StartupTimeout = startupTimeout
+	}
+
+	// UTM 根目录默认值延后到这里解析：探测会读 App Store 版 UTM 的容器目录并
+	// 触发 TCC 弹窗；显式配置了 utm_root 时保持原样，完全不碰受限目录。
+	if !explicitUTM {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			cfg.UTMRoot = defaultUTMRoot(home)
+		}
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -471,7 +492,7 @@ func applyEnv(cfg *Config) error {
 // Validate enforces the safety invariants from design.md §3 and §12.
 func (c Config) Validate() error {
 	listen := c.EffectiveListen()
-	host, portStr, err := net.SplitHostPort(listen)
+	_, portStr, err := net.SplitHostPort(listen)
 	if err != nil {
 		return fmt.Errorf("invalid listen address %q: %w", listen, err)
 	}
@@ -479,9 +500,9 @@ func (c Config) Validate() error {
 	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("invalid listen port %q", portStr)
 	}
-	if !IsLoopbackHost(host) && !c.TLS {
-		return fmt.Errorf("非回环监听 %q 必须启用 TLS（--tls）", listen)
-	}
+	// HTTPS was removed: non-loopback listens serve plain HTTP and need no TLS.
+	// The deprecated TLS fields below are still syntax-checked so old configs
+	// keep loading and are ignored by the server at runtime.
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return fmt.Errorf("--tls-cert 与 --tls-key 必须同时提供或同时留空")
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"qemu-manager/internal/qmerr"
 	"qemu-manager/internal/store"
 	"qemu-manager/internal/utm"
 )
@@ -338,6 +339,7 @@ func TestPatchResetUTMDefaults(t *testing.T) {
 		vm.VarsSource = "fresh"
 		vm.VarsPath = varsPath
 		vm.Network.LANAccess = boolPtr(false)
+		vm.Group = "工作"
 		vm.Overrides = store.Overrides{Name: stringPtr("custom"), LANAccess: boolPtr(false)}
 	})
 	fixture := testFixtureJSON(testVMID, "fresh-name")
@@ -373,6 +375,9 @@ func TestPatchResetUTMDefaults(t *testing.T) {
 	}
 	if stored.Overrides.LANAccess == nil || *stored.Overrides.LANAccess {
 		t.Fatalf("LANAccess override should survive reset: %+v", stored.Overrides)
+	}
+	if stored.Group != "工作" || view.Group != "工作" {
+		t.Fatalf("group should survive reset: stored=%q view=%q", stored.Group, view.Group)
 	}
 
 	_, err = svc.Patch(context.Background(), testVMID, PatchRequest{ResetUTMDefaults: true, Name: stringPtr("x")})
@@ -597,5 +602,88 @@ func TestPatchNotesWhileRunning(t *testing.T) {
 	got := mustGet(t, st, testVMID)
 	if !reflect.DeepEqual(got.Notes, []string{"运行中备注"}) || got.MemoryMB != 2048 {
 		t.Fatalf("rejected mixed patch changed state: notes=%#v memory=%d", got.Notes, got.MemoryMB)
+	}
+}
+
+func TestPatchGroup(t *testing.T) {
+	svc, mgr, st, cfg := newTestService(t)
+	seedVM(t, st, cfg, nil)
+
+	view, err := svc.Patch(context.Background(), testVMID, PatchRequest{Group: stringPtr("  工作  ")})
+	if err != nil {
+		t.Fatalf("Patch group: %v", err)
+	}
+	if view.Group != "工作" {
+		t.Fatalf("view.Group = %q, want 工作", view.Group)
+	}
+	if got := mustGet(t, st, testVMID).Group; got != "工作" {
+		t.Fatalf("stored group = %q, want 工作", got)
+	}
+
+	view, err = svc.Patch(context.Background(), testVMID, PatchRequest{Group: stringPtr("")})
+	if err != nil {
+		t.Fatalf("clear group: %v", err)
+	}
+	if view.Group != "" || mustGet(t, st, testVMID).Group != "" {
+		t.Fatalf("cleared group = %q", view.Group)
+	}
+
+	// Exactly 40 runes is allowed; 41 runes is rejected with field=group.
+	if _, err := svc.Patch(context.Background(), testVMID, PatchRequest{
+		Group: stringPtr(strings.Repeat("组", store.MaxGroupRunes)),
+	}); err != nil {
+		t.Fatalf("40-rune group rejected: %v", err)
+	}
+	_, err = svc.Patch(context.Background(), testVMID, PatchRequest{
+		Group: stringPtr(strings.Repeat("组", store.MaxGroupRunes+1)),
+	})
+	mustCode(t, err, "invalid_argument")
+	if field := qmerr.From(err).Details["field"]; field != "group" {
+		t.Fatalf("long group detail field = %v, want group", field)
+	}
+
+	_, err = svc.Patch(context.Background(), testVMID, PatchRequest{Group: stringPtr("a\x01b")})
+	mustCode(t, err, "invalid_argument")
+	if field := qmerr.From(err).Details["field"]; field != "group" {
+		t.Fatalf("control-char group detail field = %v, want group", field)
+	}
+	// C1 control characters (U+0080..U+009F) are rejected too, not just ASCII.
+	_, err = svc.Patch(context.Background(), testVMID, PatchRequest{Group: stringPtr("a\u0085b")})
+	mustCode(t, err, "invalid_argument")
+
+	// Running: group-only and group+notes are hot patches; mixing a stopped-only
+	// field still returns 409 and leaves the record untouched.
+	mgr.state = "running"
+	view, err = svc.Patch(context.Background(), testVMID, PatchRequest{Group: stringPtr("运行中")})
+	if err != nil {
+		t.Fatalf("group-only patch while running: %v", err)
+	}
+	if view.Group != "运行中" {
+		t.Fatalf("running group = %q", view.Group)
+	}
+	if _, err := svc.Patch(context.Background(), testVMID, PatchRequest{
+		Group: stringPtr("运行中2"),
+		Notes: &[]string{"备注"},
+	}); err != nil {
+		t.Fatalf("group+notes patch while running: %v", err)
+	}
+	_, err = svc.Patch(context.Background(), testVMID, PatchRequest{
+		Group:    stringPtr("不应写入"),
+		MemoryMB: intPtr(4096),
+	})
+	mustCode(t, err, "vm_running")
+	if got := mustGet(t, st, testVMID); got.Group != "运行中2" || got.MemoryMB != 2048 {
+		t.Fatalf("rejected mixed patch changed state: group=%q memory=%d", got.Group, got.MemoryMB)
+	}
+	mgr.state = "stopped"
+
+	// Remote VMs allow group edits too and expose group in the remote view.
+	remote := seedRemoteVM(t, st, "RM-222222222222", "remote-group")
+	view, err = svc.Patch(context.Background(), remote.ID, PatchRequest{Group: stringPtr("远程组")})
+	if err != nil {
+		t.Fatalf("Patch remote group: %v", err)
+	}
+	if view.Group != "远程组" || mustGet(t, st, remote.ID).Group != "远程组" {
+		t.Fatalf("remote group = %q", view.Group)
 	}
 }

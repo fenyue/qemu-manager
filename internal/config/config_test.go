@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestValidateRejectsNonLoopback(t *testing.T) {
+func TestValidateNonLoopbackWithoutTLS(t *testing.T) {
 	cfg, err := Default()
 	if err != nil {
 		t.Fatalf("default: %v", err)
@@ -17,20 +17,22 @@ func TestValidateRejectsNonLoopback(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("default should validate: %v", err)
 	}
-	for _, addr := range []string{"0.0.0.0:8787", "192.168.1.2:8787", "[::]:8787", "127.0.0.1"} {
+	// HTTPS was removed: non-loopback listens serve plain HTTP and need no TLS.
+	for _, addr := range []string{"0.0.0.0:8787", "192.168.1.2:8787", "[::]:8787"} {
+		ext := cfg
+		ext.ListenAddr = addr
+		ext.Addr = addr
+		if err := ext.Validate(); err != nil {
+			t.Fatalf("non-loopback listen %q without TLS should validate: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1", "0.0.0.0:notaport", "0.0.0.0:70000"} {
 		bad := cfg
 		bad.ListenAddr = addr
 		bad.Addr = addr
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("addr %q should be rejected", addr)
 		}
-	}
-	tlsCfg := cfg
-	tlsCfg.ListenAddr = "0.0.0.0:8787"
-	tlsCfg.Addr = tlsCfg.ListenAddr
-	tlsCfg.TLS = true
-	if err := tlsCfg.Validate(); err != nil {
-		t.Fatalf("external listen with TLS should validate: %v", err)
 	}
 }
 
@@ -239,11 +241,36 @@ func TestLoadListenAndTLS(t *testing.T) {
 	if _, err := Load([]string{"--listen", "127.0.0.1:8787", "--addr", "127.0.0.1:8787"}); err == nil {
 		t.Fatal("--listen with --addr must fail")
 	}
-	if _, err := Load([]string{"--listen", "0.0.0.0:8787"}); err == nil {
-		t.Fatal("non-loopback listen without TLS must fail")
+	if _, err := Load([]string{"--listen", "0.0.0.0:8787"}); err != nil {
+		t.Fatalf("non-loopback listen without TLS must work: %v", err)
+	}
+	if _, err := Load([]string{"--listen", "0.0.0.0:8787", "--tls"}); err != nil {
+		t.Fatalf("legacy --tls must still load: %v", err)
 	}
 	if _, err := Load([]string{"--listen", "[::1]:8787"}); err != nil {
 		t.Fatalf("IPv6 loopback without TLS must work: %v", err)
+	}
+}
+
+func TestLoadLegacyConfigWithTLS(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := `{
+	  "listen": "0.0.0.0:8787",
+	  "tls": true,
+	  "state_dir": "state",
+	  "vms_dir": "vms",
+	  "utm_root": "utm"
+	}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load([]string{"--config", path})
+	if err != nil {
+		t.Fatalf("old config with tls:true must still load: %v", err)
+	}
+	if cfg.ListenAddr != "0.0.0.0:8787" || !cfg.TLS {
+		t.Fatalf("legacy config = listen %q tls %v", cfg.ListenAddr, cfg.TLS)
 	}
 }
 
@@ -405,5 +432,34 @@ func TestLoadAutoInstallQEMUFile(t *testing.T) {
 	}
 	if cfg.AutoInstallQEMU {
 		t.Fatal("config.json auto_install_qemu=false must disable auto install")
+	}
+}
+
+func TestDefaultUTMRootPrefersDirectDownloadLocation(t *testing.T) {
+	// 默认值探测先看直装版位置、最后才碰 App Store 容器（读容器会触发 TCC
+	// 「访问其他 App 的数据」弹窗）；这里用临时 home 验证顺序与优先级。
+	home := t.TempDir()
+	direct := filepath.Join(home, "Virtual Machines.localized")
+	if err := os.MkdirAll(filepath.Join(direct, "demo.utm"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if got := defaultUTMRoot(home); got != direct {
+		t.Fatalf("defaultUTMRoot = %q, want direct-download dir %q", got, direct)
+	}
+}
+
+func TestLoadKeepsExplicitUTMRoot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	explicit := filepath.Join(dir, "myutm")
+	if err := os.WriteFile(path, []byte(`{"utm_root":"`+filepath.ToSlash(explicit)+`"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load([]string{"--config", path})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.UTMRoot != explicit {
+		t.Fatalf("UTMRoot = %q, want explicit %q", cfg.UTMRoot, explicit)
 	}
 }

@@ -27,6 +27,7 @@ type VMView struct {
 	RTCLocalTime    bool            `json:"rtc_local_time"`
 	Disks           []DiskView      `json:"disks"`
 	Network         *NetworkView    `json:"network"`
+	ExtraNetworks   []NetworkView   `json:"extra_networks,omitempty"`
 	Display         DisplayView     `json:"display"`
 	Input           store.InputMode `json:"input"`
 	Audio           bool            `json:"audio"`
@@ -35,13 +36,16 @@ type VMView struct {
 	Balloon         bool            `json:"balloon"`
 	ExtraArgs       []string        `json:"extra_args"`
 	Notes           []string        `json:"notes"`
+	Group           string          `json:"group,omitempty"`
 	Warnings        []string        `json:"warnings"`
 	LANIP           string          `json:"lan_ip"`
 	UTMPath         string          `json:"utm_path"`
 	UTMUUID         string          `json:"utm_uuid"`
 	UTMConfigSHA256 string          `json:"utm_config_sha256"`
-	LastError       string          `json:"last_error"`
-	QMPOK           bool            `json:"qmp_ok"`
+	// Remote is only set for source=vmware-remote records; nil otherwise.
+	Remote    *store.RemoteInfo `json:"remote,omitempty"`
+	LastError string            `json:"last_error"`
+	QMPOK     bool              `json:"qmp_ok"`
 	// Stats is sampled on the background loop; nil means nothing fresh is
 	// known (stopped VM, missing channel, or a failed sample).
 	Stats *VMStatsView `json:"stats,omitempty"`
@@ -112,15 +116,18 @@ type NetworkView struct {
 	// allocation (no explicit user pick). Pinned ports are never reassigned.
 	SSHPortAuto bool `json:"ssh_port_auto"`
 	// GuestIPs are the addresses the in-guest qemu-guest-agent reported
-	// (loopback and IPv6 link-local filtered, IPv4 first), or the address
-	// observed on QEMU's user-mode network when no agent answered. IPState is
+	// (loopback and IPv6 link-local filtered, IPv4 first), the address
+	// observed on QEMU's user-mode network when no agent answered, or the
+	// bridged guest's address found in the host ARP table by MAC. IPState is
 	// one of the qemu IPState* states: ok/unavailable/no_channel/channel_down/
-	// user_net/probing. user_net means the address came from QEMU's network
+	// user_net/arp/probing. user_net means the address came from QEMU's network
 	// view (usernet table or a verified SSH host forward), not from the guest;
-	// probing means the first 90 s after start without a conclusion yet. Both
-	// fields stay empty for unknown (stopped/external), so unknown is never
-	// disguised as an empty list or as unavailable; a running VM without a QGA
-	// channel can still carry user_net/probing from the fallback.
+	// arp means a bridged guest without a QGA answer was located through the
+	// host ARP table; probing means the first 90 s after start without a
+	// conclusion yet. Both fields stay empty for unknown (stopped/external), so
+	// unknown is never disguised as an empty list or as unavailable; a running
+	// VM without a QGA channel can still carry user_net/arp/probing from the
+	// fallback.
 	GuestIPs []string `json:"guest_ips,omitempty"`
 	IPState  string   `json:"ip_state,omitempty"`
 }
@@ -172,6 +179,19 @@ type CreateRequest struct {
 	Profile     string `json:"profile"`
 }
 
+// AddDiskRequest is the POST /api/vms/{id}/disks body. Interface defaults to
+// virtio; SizeGB must be a whole number between 1 and 2048.
+type AddDiskRequest struct {
+	SizeGB    int    `json:"size_gb"`
+	Interface string `json:"interface"`
+}
+
+// AddNetworkRequest is the POST /api/vms/{id}/networks body. Mode is user or
+// bridged; at most one bridged NIC may exist per VM.
+type AddNetworkRequest struct {
+	Mode string `json:"mode"`
+}
+
 // PatchRequest is the PATCH /api/vms/{id} body. Nil pointers are omitted
 // fields; a non-nil pointer is applied even when it carries zero value.
 type PatchRequest struct {
@@ -190,9 +210,12 @@ type PatchRequest struct {
 	CDISO       *string   `json:"cd_iso"`
 	ExtraArgs   *[]string `json:"extra_args"`
 	Notes       *[]string `json:"notes"`
-	LANAccess   *bool     `json:"lan_access"`
-	NetworkMode *string   `json:"network_mode"`
-	BootMode    *string   `json:"boot_mode"`
+	// Group is the sidebar group label; nil leaves it untouched, an empty
+	// string moves the VM out of any group.
+	Group       *string `json:"group,omitempty"`
+	LANAccess   *bool   `json:"lan_access"`
+	NetworkMode *string `json:"network_mode"`
+	BootMode    *string `json:"boot_mode"`
 	// ClearStartBlock lifts the import-time start gate. The API is one-way
 	// here: the gate can only be cleared, never set, through PATCH.
 	ClearStartBlock bool `json:"clear_start_block"`

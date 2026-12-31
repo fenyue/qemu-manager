@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -25,7 +24,6 @@ import (
 	"qemu-manager/internal/qemu"
 	"qemu-manager/internal/qemudist"
 	"qemu-manager/internal/store"
-	"qemu-manager/internal/tlsutil"
 )
 
 func runServe(args []string, stdout, stderr io.Writer) int {
@@ -54,6 +52,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 // connections and stops monitoring but never signals a running QEMU: VMs are
 // deliberately left alive across manager restarts.
 func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout io.Writer) error {
+	if cfg.TLS {
+		// HTTPS support was removed. Old configs/plists may still carry tls:true
+		// or --tls; keep starting so upgrades never break, but always serve HTTP.
+		logger.Warn("HTTPS 已移除，忽略 TLS 配置并改用纯 HTTP 提供服务", "listen", cfg.ListenAddr)
+	}
 	// The managed QEMU is resolved before any state directory work: on a fresh
 	// bundle this is the first thing a user sees, and a failure must not abort
 	// startup (the system QEMU remains a valid fallback).
@@ -97,25 +100,6 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 			initRes.InitialPasswordPath, initRes.Username)
 	}
 
-	certPath, keyPath := cfg.TLSCert, cfg.TLSKey
-	if cfg.TLS && certPath == "" {
-		// The generated certificate must cover the address users type in the
-		// browser: every interface IPv4, QM_LAN_IP, and a concrete --listen host.
-		hosts := append([]string(nil), cfg.TLSHosts...)
-		if cfg.LANIP != "" {
-			hosts = append(hosts, cfg.LANIP)
-		}
-		if host, _, splitErr := net.SplitHostPort(cfg.ListenAddr); splitErr == nil &&
-			host != "" && host != "0.0.0.0" && host != "::" {
-			hosts = append(hosts, host)
-		}
-		certPath, keyPath, err = tlsutil.EnsureCert(cfg.StateDir, hosts)
-		if err != nil {
-			return fmt.Errorf("prepare TLS certificate: %w", err)
-		}
-		logger.Info("using generated TLS certificate", "cert", certPath, "hosts", hosts)
-	}
-
 	mgr := qemu.NewManager(*cfg, st)
 	defer mgr.Shutdown()
 	if err := mgr.Reconcile(ctx); err != nil {
@@ -123,15 +107,20 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 	}
 
 	service := app.New(*cfg, st, mgr, logger)
+	// Background refresh: remote VMware state/disk usage and local disk sizes.
+	// It exits when ctx is cancelled (server shutdown).
+	go service.RunBackgroundRefresh(ctx)
 	httpAPI := api.New(api.Options{
 		Backend:    service,
 		Token:      token,
 		LocalToken: localToken,
 		Addr:       cfg.ListenAddr,
-		TLS:        cfg.TLS,
-		Auth:       authMgr,
-		Version:    version,
-		Logger:     logger,
+		// HTTPS was removed; the server always speaks plain HTTP. Pass false so
+		// cookies, HSTS and WebSocket URLs use the HTTP variants.
+		TLS:     false,
+		Auth:    authMgr,
+		Version: version,
+		Logger:  logger,
 	})
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
@@ -151,13 +140,9 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 		}
 	}
 	scheme := "http"
-	if cfg.TLS {
-		scheme = "https"
-	}
 	logger.Info("qemu-manager listening",
 		"addr", cfg.ListenAddr,
 		"scheme", scheme,
-		"tls", cfg.TLS,
 		"state", cfg.StateDir,
 		"vms", len(vms),
 		"running", running,
@@ -167,7 +152,6 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 		version, scheme, cfg.ListenAddr, cfg.StateDir)
 
 	handler := httpAPI.Handler()
-	var serveLn net.Listener = ln
 	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -175,23 +159,9 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 		// WriteTimeout stays unset: noVNC WebSocket connections are long-lived
 		// and a server-wide write deadline would tear them down mid-session.
 	}
-	if cfg.TLS {
-		cert, loadErr := tls.LoadX509KeyPair(certPath, keyPath)
-		if loadErr != nil {
-			_ = ln.Close()
-			return fmt.Errorf("load TLS certificate: %w", loadErr)
-		}
-		tlsCfg := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{"h2", "http/1.1"},
-		}
-		httpSrv.TLSConfig = tlsCfg
-		httpSrv.Handler = redirectHTTPToHTTPS(handler)
-		serveLn = newSniffListener(ln, tlsCfg.Clone())
-	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- httpSrv.Serve(serveLn)
+		errCh <- httpSrv.Serve(ln)
 	}()
 
 	select {
@@ -315,11 +285,11 @@ func printServeUsage(w io.Writer) {
 不会停止已由本管理器启动的虚拟机。
 
 flags:
-  --listen 0.0.0.0:8787        监听地址（回环为 127.0.0.1:8787）
-  --tls                        启用 HTTPS（非回环监听必须启用；同端口也接受明文 HTTP 并 308 跳转到 HTTPS）
-  --tls-cert <path>            自定义证书（与 --tls-key 成对；默认自签）
-  --tls-key <path>             自定义私钥
-  --tls-host <name>            追加证书 DNS SAN，可重复或逗号分隔
+  --listen 0.0.0.0:8787        监听地址（默认纯 HTTP；回环为 127.0.0.1:8787）
+  --tls                        已弃用：保留解析以兼容旧配置/旧 plist，运行时忽略（始终纯 HTTP）
+  --tls-cert <path>            已弃用：保留解析以兼容旧配置，不生效
+  --tls-key <path>             已弃用：保留解析以兼容旧配置，不生效
+  --tls-host <name>            已弃用：保留解析以兼容旧配置，不生效（可重复或逗号分隔）
   --addr 127.0.0.1:8787        兼容旧参数（等价 --listen）
   --manager-port 8787          监听端口（等价 --listen 127.0.0.1:<port>）
   --data <dir>                 状态目录（别名 --state-dir）
@@ -331,6 +301,7 @@ flags:
   --vncviewer <path>           TigerVNC vncviewer
   --stop-grace 60s             优雅关机超时
 
-环境变量: QM_LISTEN、QM_TLS、QM_PASSWORD（首次初始化登录密码）、QM_LAN_IP。
+环境变量: QM_LISTEN、QM_PASSWORD（首次初始化登录密码）、QM_LAN_IP。
+QM_TLS 为已弃用兼容项，仍可解析但在运行时忽略。
 `)
 }

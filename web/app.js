@@ -4,6 +4,9 @@ import {
   statusMeta,
   stateSupports,
   formatBytes,
+  diskUsageText,
+  remoteDiskText,
+  createRemoteRefresher,
   formatUptime,
   shortID,
   toast,
@@ -21,11 +24,21 @@ const PORT_RANGES = {
   ssh: [2200, 2299],
 };
 
+const SIDEBAR_WIDTH_KEY = "qm.sidebarWidth";
+const SIDEBAR_DEFAULT_WIDTH = 320;
+const SIDEBAR_MIN_WIDTH = 220;
+const SIDEBAR_MAX_WIDTH = 560;
+const SIDEBAR_MIN_DETAIL_WIDTH = 360;
+const SIDEBAR_KEY_STEP = 16;
+const GROUPS_COLLAPSED_KEY = "qm.groupsCollapsed";
+
 const state = {
   vms: [],
   counts: { total: 0, running: 0, blocked: 0 },
   selectedId: null,
   search: "",
+  // 折叠的分组名集合；null 表示还没从 localStorage 读过。
+  collapsedGroups: null,
   listLoading: false,
   connOk: true,
   busy: new Set(),
@@ -58,6 +71,11 @@ const state = {
   theme: "system",
   isos: [],
   profiles: [],
+  // 「同步 VMware」进行中标志：防止连点并发触发两次同步。
+  remoteSyncing: false,
+  // 分组管理弹窗打开时的基线：vmID -> 原分组名；保存时只 PATCH 变化项。
+  groupsInitial: null,
+  groupsSaving: false,
 };
 
 const refs = {
@@ -69,6 +87,20 @@ const refs = {
   counts: $("sidebar-counts"),
   btnCreate: $("btn-create"),
   btnImport: $("btn-import"),
+  btnGroups: $("btn-groups"),
+  groupsDialog: $("dlg-groups"),
+  groupsVMList: $("groups-vm-list"),
+  groupsOptions: $("groups-options"),
+  groupsSave: $("btn-groups-save"),
+  addDiskSize: $("add-disk-size"),
+  addDiskInterface: $("add-disk-interface"),
+  btnAddDisk: $("btn-add-disk"),
+  addDiskHint: $("add-disk-hint"),
+  addNetMode: $("add-net-mode"),
+  btnAddNetwork: $("btn-add-network"),
+  addNetHint: $("add-net-hint"),
+  addNetLimit: $("add-net-limit"),
+  settingsExtraNets: $("settings-extra-nets"),
   detailEmpty: $("detail-empty"),
   // 滚动容器是 <main class="detail">，不是里面的 #detail-content：2 秒轮询
   // 重绘卡片时必须保住它的 scrollTop。
@@ -134,6 +166,16 @@ const refs = {
   clipboardConsole: $("btn-clipboard-console"),
   bootWrap: $("settings-boot-wrap"),
   bootMode: $("settings-boot-mode"),
+  remoteSync: $("btn-remote-sync"),
+  remoteDialog: $("dlg-remote-config"),
+  remoteForm: $("form-remote-config"),
+  remoteHost: $("remote-host"),
+  remotePort: $("remote-port"),
+  remoteUser: $("remote-user"),
+  remoteSave: $("btn-remote-save"),
+  remoteSetupSteps: $("remote-setup-steps"),
+  remoteSetupKeys: $("remote-setup-keys"),
+  remoteSetupScripts: $("remote-setup-scripts"),
 };
 
 function currentVM() {
@@ -193,6 +235,126 @@ function cycleTheme() {
   applyTheme(THEMES[(idx + 1) % THEMES.length]);
 }
 
+/* ---------------------------- sidebar resize --------------------------- */
+
+function readStoredSidebarWidth() {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
+    if (raw === null) return SIDEBAR_DEFAULT_WIDTH;
+    const width = Number.parseFloat(raw);
+    return Number.isFinite(width) && width > 0 ? width : SIDEBAR_DEFAULT_WIDTH;
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function writeStoredSidebarWidth(width) {
+  try {
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(Math.round(width)));
+  } catch {
+    // 隐私模式等存不下时，本次会话内的宽度仍然有效。
+  }
+}
+
+// 用户偏好宽度只钳制到 220..560，不按容器宽度降级，避免窄窗口拖一次就把
+// 用户原先更大的偏好宽度永久写小。
+function clampPreferredSidebarWidth(width) {
+  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.round(Math.min(Math.max(width, SIDEBAR_MIN_WIDTH), SIDEBAR_MAX_WIDTH));
+}
+
+// 视觉宽度在偏好基础上再按当前容器上限钳制：不超过 560px，且给右侧详情留
+// 至少 360px，避免把详情挤没。容器钳制只影响显示，不改偏好与存储。
+function clampSidebarWidth(width) {
+  const preferred = clampPreferredSidebarWidth(width);
+  const layout = document.querySelector(".layout");
+  const layoutWidth = layout ? layout.clientWidth : 0;
+  const maxByContainer =
+    layoutWidth > 0 ? layoutWidth - SIDEBAR_MIN_DETAIL_WIDTH : SIDEBAR_MAX_WIDTH;
+  const upper = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, maxByContainer));
+  return Math.min(preferred, upper);
+}
+
+// 偏好宽度是用户设定/存储的原值；视觉宽度按当前容器钳制。窗口缩小时只钳制
+// CSS 变量、不改存储，窗口再拉宽时自动恢复用户原先的宽度。
+let sidebarPreferredWidth = SIDEBAR_DEFAULT_WIDTH;
+
+function applySidebarWidth(width) {
+  const clamped = clampSidebarWidth(width);
+  document.documentElement.style.setProperty("--sidebar-width", `${clamped}px`);
+  const splitter = $("sidebar-splitter");
+  if (splitter) splitter.setAttribute("aria-valuenow", String(clamped));
+  return clamped;
+}
+
+function initSidebarResizer() {
+  const splitter = $("sidebar-splitter");
+  const sidebar = document.querySelector(".sidebar");
+  if (!splitter || !sidebar) return;
+  sidebarPreferredWidth = clampPreferredSidebarWidth(readStoredSidebarWidth());
+  applySidebarWidth(sidebarPreferredWidth);
+
+  let dragging = false;
+  let dragPointerId = null;
+
+  splitter.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    // preventDefault 会阻止默认聚焦，部分浏览器里点完焦点不在分隔条上，
+    // 方向键就不生效；这里显式聚焦。
+    splitter.focus();
+    dragging = true;
+    dragPointerId = event.pointerId;
+    // pointer capture 保证指针移出分隔条甚至窗口后仍继续跟随。
+    try {
+      splitter.setPointerCapture(event.pointerId);
+    } catch {
+      // 合成事件没有活跃指针时 capture 会抛错，忽略即可。
+    }
+    document.body.classList.add("sidebar-resizing");
+  });
+  splitter.addEventListener("pointermove", (event) => {
+    if (!dragging || event.pointerId !== dragPointerId) return;
+    const width = event.clientX - sidebar.getBoundingClientRect().left;
+    sidebarPreferredWidth = clampPreferredSidebarWidth(width);
+    applySidebarWidth(sidebarPreferredWidth);
+  });
+  const finishDrag = (event) => {
+    if (!dragging || event.pointerId !== dragPointerId) return;
+    dragging = false;
+    dragPointerId = null;
+    try {
+      if (splitter.hasPointerCapture(event.pointerId)) splitter.releasePointerCapture(event.pointerId);
+    } catch {
+      // 同上，合成事件可能没有可释放的 capture。
+    }
+    document.body.classList.remove("sidebar-resizing");
+    applySidebarWidth(sidebarPreferredWidth);
+    writeStoredSidebarWidth(sidebarPreferredWidth);
+  };
+  splitter.addEventListener("pointerup", finishDrag);
+  splitter.addEventListener("pointercancel", finishDrag);
+  // capture 被浏览器意外收走（如元素隐藏/系统手势）时也收尾，避免 dragging
+  // 与 body.sidebar-resizing 残留；lostpointercapture 的 event.pointerId 仍有效。
+  splitter.addEventListener("lostpointercapture", finishDrag);
+  splitter.addEventListener("dblclick", () => {
+    sidebarPreferredWidth = SIDEBAR_DEFAULT_WIDTH;
+    applySidebarWidth(sidebarPreferredWidth);
+    writeStoredSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+  });
+  splitter.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const delta = event.key === "ArrowLeft" ? -SIDEBAR_KEY_STEP : SIDEBAR_KEY_STEP;
+    sidebarPreferredWidth = clampPreferredSidebarWidth(sidebarPreferredWidth + delta);
+    applySidebarWidth(sidebarPreferredWidth);
+    writeStoredSidebarWidth(sidebarPreferredWidth);
+  });
+  globalThis.addEventListener("resize", () => {
+    applySidebarWidth(sidebarPreferredWidth);
+  });
+}
+
 /* ----------------------------- VM list -------------------------------- */
 
 function filteredVMs() {
@@ -250,18 +412,21 @@ function connectionBadge(vm) {
 
 function listBadges(vm) {
   const badges = [];
+  // 远程 VMware 虚拟机永远带主机名徽标，排在最前，一眼分清它不在本机。
+  if (vm.remote) badges.push({ text: `远程 · ${vm.remote.host}`, kind: "remote" });
   if (vm.state === "external") badges.push({ text: "外部占用", kind: "" });
   const connection = connectionBadge(vm);
   if (connection) badges.push(connection);
   return badges;
 }
 
-// 列表页 IP 列：ok 或 user_net 态取第一个客户机 IP（完整列表在详情网络卡）；
+// 列表页 IP 列：ok / user_net / arp 态取第一个客户机 IP（完整列表在详情网络卡）；
 // 读不到时直接隐藏这行，而不是给 11 台机器各挂一个「IP —」制造噪音。缺 IP
 // 的原因由详情网络卡按 ip_state 说明。
 function listIpText(vm) {
   const ips = vm.network?.guest_ips ?? [];
-  if ((vm.network?.ip_state === "ok" || vm.network?.ip_state === "user_net") && ips.length) {
+  const ipState = vm.network?.ip_state;
+  if ((ipState === "ok" || ipState === "user_net" || ipState === "arp") && ips.length) {
     return `IP ${ips[0]}`;
   }
   return "";
@@ -280,27 +445,245 @@ function updateListItem(li, vm) {
     flags.appendChild(el("span", badge.kind ? `vm-flag ${badge.kind}` : "vm-flag", badge.text));
   }
   flags.hidden = badges.length === 0;
-  li.querySelector(".vm-meta").textContent =
-    `${vm.memory_mb} MiB · ${vm.cpus} vCPU · ${shortID(vm.id)}`;
+  // 远程 VM 的内存/CPU 是 vmrun 清单里拿不到的本机 QEMU 语义，改显系统类型。
+  li.querySelector(".vm-meta").textContent = vm.remote
+    ? `VMware · ${vm.remote.guest_os || "未知系统"} · ${shortID(vm.id)}`
+    : `${vm.memory_mb} MiB · ${vm.cpus} vCPU · ${shortID(vm.id)}`;
   const ipText = listIpText(vm);
   const ipEl = li.querySelector(".vm-ip");
   ipEl.textContent = ipText;
   ipEl.hidden = !ipText;
 }
 
+function groupNameOf(vm) {
+  return String(vm.group ?? "").trim();
+}
+
+// 折叠状态存 localStorage（JSON 字符串数组），只在用户点击组头时写回；
+// 读失败或值损坏时按全部展开处理。内存里缓存一份，避免 2 秒轮询反复解析。
+function loadCollapsedGroups() {
+  if (state.collapsedGroups) return state.collapsedGroups;
+  const collapsed = new Set();
+  try {
+    const raw = localStorage.getItem(GROUPS_COLLAPSED_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) {
+      for (const name of parsed) {
+        if (typeof name === "string") collapsed.add(name);
+      }
+    }
+  } catch {
+    // 隐私模式或损坏值：回退为全部展开。
+  }
+  state.collapsedGroups = collapsed;
+  return collapsed;
+}
+
+function saveCollapsedGroups(collapsed) {
+  try {
+    localStorage.setItem(GROUPS_COLLAPSED_KEY, JSON.stringify(Array.from(collapsed)));
+  } catch {
+    // 存不下只影响刷新后的记忆，当前会话内的折叠仍然有效。
+  }
+}
+
+// 清理已不存在分组的折叠记录：分组删光后名字不该留在存储里，否则以后新建
+// 同名分组会意外处于折叠态。只有真的删掉条目时才写回 localStorage，避免
+// 2 秒列表轮询反复写盘。
+function pruneCollapsedGroups(collapsed) {
+  const known = new Set();
+  for (const vm of state.vms) {
+    const name = groupNameOf(vm);
+    if (name !== "") known.add(name);
+  }
+  let changed = false;
+  for (const name of Array.from(collapsed)) {
+    if (!known.has(name)) {
+      collapsed.delete(name);
+      changed = true;
+    }
+  }
+  if (changed) saveCollapsedGroups(collapsed);
+  return collapsed;
+}
+
+/* ---------------------------- group dialog ----------------------------- */
+
+const GROUP_MAX_LEN = 40;
+
+// 分组管理弹窗：列出全部虚拟机，保存时只对改动过的 VM 逐台 PATCH {group}。
+// 空串表示移出分组；单台失败不阻断其余，失败项保留在弹窗里供重试。
+function openGroupsDialog() {
+  const vms = state.vms ?? [];
+  const list = refs.groupsVMList;
+  clear(list);
+  const initial = new Map();
+  const names = Array.from(
+    new Set(vms.map(groupNameOf).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  clear(refs.groupsOptions);
+  for (const name of names) {
+    const option = document.createElement("option");
+    option.value = name;
+    refs.groupsOptions.appendChild(option);
+  }
+  for (const vm of vms) {
+    initial.set(vm.id, groupNameOf(vm));
+    const row = el("div", "groups-vm-row");
+    row.appendChild(el("div", "groups-vm-name", vm.name));
+    const input = document.createElement("input");
+    input.type = "text";
+    input.maxLength = 80;
+    input.dataset.vmId = vm.id;
+    input.value = vm.group ?? "";
+    input.setAttribute("list", "groups-options");
+    input.placeholder = "留空表示未分组";
+    input.setAttribute("aria-label", `${vm.name} 的分组`);
+    row.appendChild(input);
+    list.appendChild(row);
+  }
+  if (!vms.length) list.appendChild(el("div", "hint", "暂无虚拟机"));
+  state.groupsInitial = initial;
+  state.groupsSaving = false;
+  refs.groupsSave.disabled = false;
+  openDialog(refs.groupsDialog);
+  const first = list.querySelector("input[data-vm-id]");
+  if (first) first.focus();
+}
+
+async function saveGroupsDialog() {
+  if (state.groupsSaving) return;
+  const initial = state.groupsInitial;
+  if (!initial) return;
+  const changes = [];
+  for (const input of refs.groupsVMList.querySelectorAll("input[data-vm-id]")) {
+    const id = input.dataset.vmId;
+    if (!initial.has(id)) continue;
+    const value = input.value.trim();
+    // 与后端一致按码点计数；超限直接拦下，不发请求。
+    if (Array.from(value).length > GROUP_MAX_LEN) {
+      showError(new Error(`分组名不能超过 ${GROUP_MAX_LEN} 字：${value}`));
+      input.focus();
+      return;
+    }
+    if (value !== initial.get(id)) changes.push({ id, group: value, input });
+  }
+  if (!changes.length) {
+    toast("没有改动");
+    closeDialog(refs.groupsDialog);
+    state.groupsInitial = null;
+    return;
+  }
+  state.groupsSaving = true;
+  refs.groupsSave.disabled = true;
+  const failed = [];
+  try {
+    for (const change of changes) {
+      try {
+        await api.patchVM(change.id, { group: change.group });
+        initial.set(change.id, change.group);
+      } catch (err) {
+        const vm = state.vms.find((item) => item.id === change.id);
+        failed.push({ name: vm?.name ?? change.id, error: err });
+      }
+    }
+  } finally {
+    state.groupsSaving = false;
+    refs.groupsSave.disabled = false;
+  }
+  if (failed.length) {
+    const names = failed.map((item) => item.name).join("、");
+    toast(`以下虚拟机分组保存失败：${names}`, "error");
+    // 成功项已落库：刷新列表让侧栏立即反映，同时保留弹窗供失败项重试。
+    await refreshVMs();
+  } else {
+    toast("分组已保存", "success");
+    closeDialog(refs.groupsDialog);
+    state.groupsInitial = null;
+    await refreshVMs(true);
+  }
+}
+
+function createGroupHeaderRow(name) {
+  const row = el("li", "group-header-row");
+  row.dataset.group = name;
+  const button = el("button", "group-header");
+  button.type = "button";
+  // 点击只切换折叠并写回本地存储；渲染阶段绝不写 localStorage。
+  button.addEventListener("click", () => {
+    const group = row.dataset.group;
+    const collapsed = loadCollapsedGroups();
+    if (collapsed.has(group)) collapsed.delete(group);
+    else collapsed.add(group);
+    saveCollapsedGroups(collapsed);
+    renderList();
+  });
+  row.appendChild(button);
+  return row;
+}
+
+function updateGroupHeaderRow(row, name, count, collapsed) {
+  row.classList.toggle("collapsed", collapsed);
+  const button = row.firstElementChild;
+  clear(button);
+  button.appendChild(el("span", "group-arrow", collapsed ? "▸" : "▾"));
+  button.appendChild(el("span", "group-name", name === "" ? "未分组" : name));
+  button.appendChild(el("span", "group-count", String(count)));
+  button.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  button.title = `${name === "" ? "未分组" : name}（${count} 台）`;
+}
+
 function renderList() {
   const visible = filteredVMs();
+  const searching = state.search.trim() !== "";
   const existing = new Map();
-  for (const li of Array.from(refs.list.children)) existing.set(li.dataset.id, li);
+  const existingHeaders = new Map();
+  for (const node of Array.from(refs.list.children)) {
+    if (node.classList.contains("group-header-row")) existingHeaders.set(node.dataset.group, node);
+    else if (node.dataset.id) existing.set(node.dataset.id, node);
+  }
   const frag = document.createDocumentFragment();
-  for (const vm of visible) {
+  const appendVM = (vm) => {
     let li = existing.get(vm.id);
     if (!li) li = createListItem(vm);
     updateListItem(li, vm);
     existing.delete(vm.id);
     frag.appendChild(li);
+  };
+  const hasGroups = state.vms.some((vm) => groupNameOf(vm) !== "");
+  // 无论平铺还是分组渲染都先清理失效的折叠记录（只在真有删除时写存储）。
+  const collapsed = pruneCollapsedGroups(loadCollapsedGroups());
+  // 搜索态下匹配结果全是未分组 VM 时不渲染孤立的「未分组」组头，直接平铺。
+  const searchHasGroups = !searching || visible.some((vm) => groupNameOf(vm) !== "");
+  if (!hasGroups || !searchHasGroups) {
+    // 没有任何分组（或搜索只剩未分组结果）时保持原平铺输出。
+    for (const vm of visible) appendVM(vm);
+  } else {
+    const groups = new Map();
+    for (const vm of visible) {
+      const name = groupNameOf(vm);
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(vm);
+    }
+    const ordered = Array.from(groups.keys())
+      .filter((name) => name !== "")
+      .sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+    // 未分组固定排最后。
+    if (groups.has("")) ordered.push("");
+    for (const name of ordered) {
+      const vms = groups.get(name);
+      // 搜索时强制展开，且不读也不改动保存的折叠状态。
+      const isCollapsed = !searching && collapsed.has(name);
+      let row = existingHeaders.get(name);
+      if (!row) row = createGroupHeaderRow(name);
+      existingHeaders.delete(name);
+      updateGroupHeaderRow(row, name, vms.length, isCollapsed);
+      frag.appendChild(row);
+      if (!isCollapsed) for (const vm of vms) appendVM(vm);
+    }
   }
   for (const stale of existing.values()) stale.remove();
+  for (const stale of existingHeaders.values()) stale.remove();
   refs.list.appendChild(frag);
   refs.listEmpty.hidden = state.vms.length > 0;
   refs.listEmpty.textContent = state.vms.length > 0 ? "没有匹配的虚拟机" : "暂无虚拟机";
@@ -326,6 +709,7 @@ function kvRows(card, rows) {
     const rowEl = el("div", "kv-row");
     rowEl.appendChild(el("span", "kv-label", row.label));
     const value = el("span", row.mono ? "kv-value mono" : "kv-value", row.value);
+    if (row.cls) value.classList.add(...row.cls.split(" "));
     if (row.title) value.title = row.title;
     rowEl.appendChild(value);
     list.appendChild(rowEl);
@@ -338,27 +722,45 @@ function totalDiskBytes(vm) {
   return (vm.disks ?? []).reduce((sum, disk) => sum + (disk.virtual_size_bytes || 0), 0);
 }
 
+// 已用空间只算硬盘（排除 cdrom）；后端定时 stat 刷新 actual_size_bytes。
+function totalDiskUsedBytes(vm) {
+  return (vm.disks ?? [])
+    .filter((disk) => disk.media === "disk")
+    .reduce((sum, disk) => sum + (disk.actual_size_bytes || 0), 0);
+}
+
 // 客户机 IP 按后端 ip_state 逐态给文案（ok / unavailable / no_channel /
-// channel_down / user_net / probing / unknown）。unknown 在运行中只表示「还没
-// 读到」，不能说成没有 IP；user_net 表示地址来自 QEMU 用户网络侧探测而非客户机
-// 自报；ok 且有列表时由 renderNetworkCard 画成等宽 IP 值，这里返回空串。
+// channel_down / user_net / arp / probing / unknown）。unknown 在运行中只表示
+// 「还没读到」，不能说成没有 IP；user_net 表示地址来自 QEMU 用户网络侧探测；
+// arp 表示地址由宿主机 ARP 表按 MAC 解析（客户机没跑 qemu-guest-agent）；
+// ok 且有列表时由 renderNetworkCard 画成等宽 IP 值，这里返回空串。
 function guestIpLine(vm) {
   const network = vm.network;
   if (!network) return "";
   const ips = network.guest_ips ?? [];
+  // 桥接模式不依赖 qemu-guest-agent：读不到代理时由宿主机 ARP 表按 MAC 解析，
+  // 所以代理类状态对桥接 VM 统一解释成「还在等局域网 IP」。
+  const bridged = network.mode === "bridged";
+  const bridgedWaiting =
+    "等待局域网 IP：宿主机 ARP 表暂时没有这台客户机的记录（客户机需已连上局域网）";
   switch (network.ip_state) {
     case "ok":
       return ips.length ? "" : "客户机未报告有效 IP";
     case "unavailable":
-      return "未运行 qemu-guest-agent，读不到 IP";
+      return bridged ? bridgedWaiting : "未运行 qemu-guest-agent，读不到 IP";
     case "no_channel":
-      return "虚拟机启动时未启用客户机代理通道，重启虚拟机后可读取";
+      return bridged
+        ? bridgedWaiting
+        : "虚拟机启动时未启用客户机代理通道，重启虚拟机后可读取";
     case "channel_down":
+      if (bridged) return bridgedWaiting;
       // 端点存在但连不上：可能是客户机没装 agent，也可能是套接字侧失效。
       // 两种都不该断言死因，给一个可执行的下一步。
       return "读不到（客户机未运行 qemu-guest-agent 或代理通道已断开），重启虚拟机后可重试";
     case "user_net":
       return ips.length ? "" : "QEMU 网络侧没有给出可用的客户机地址";
+    case "arp":
+      return ips.length ? "" : "宿主机 ARP 表里还没有这台客户机的记录";
     case "probing":
       return "正在探测客户机 IP…（虚拟机启动后需要一点时间）";
     case "unknown":
@@ -366,6 +768,29 @@ function guestIpLine(vm) {
       // 停止/外部占用时后端不下发 ip_state（omitempty），也归入 unknown。
       return vm.state === "running" ? "正在读取…" : "虚拟机未运行";
   }
+}
+
+// 额外网卡列表：主网卡未配置时也要渲染，避免只配置了额外网卡的虚拟机
+// 在详情页看不到网卡信息。
+function appendExtraNetworks(card, vm) {
+  const extras = vm.extra_networks ?? [];
+  if (!extras.length) return;
+  const wrap = el("div", "extra-nets");
+  wrap.appendChild(el("div", "extra-nets-title", `额外网卡（${extras.length} 块）`));
+  extras.forEach((extra, index) => {
+    const modeText =
+      extra.mode === "bridged"
+        ? `桥接 (${extra.bridge || "en0"})`
+        : extra.mode === "user"
+          ? "user (NAT)"
+          : extra.mode || "—";
+    const row = el("div", "extra-net-row");
+    row.appendChild(el("span", "extra-net-index", `网卡 ${index + 2}`));
+    row.appendChild(el("span", "extra-net-mode val-net", modeText));
+    row.appendChild(el("span", "extra-net-mac mono", extra.mac || "—"));
+    wrap.appendChild(row);
+  });
+  card.appendChild(wrap);
 }
 
 // 网络与访问卡：模式、IP、MAC、转发、局域网访问、连接地址与端口编辑收进
@@ -378,12 +803,16 @@ function renderNetworkCard(vm) {
   const net = vm.network;
   if (!net) {
     kvRows(card, [{ label: "模式", value: "未配置" }]);
+    appendExtraNetworks(card, vm);
     appendOverview(card);
     return;
   }
   const bridged = net.mode === "bridged";
   const ssh = (net.hostfwd ?? []).find((fwd) => fwd.guest_port === 22);
-  const ips = net.ip_state === "ok" || net.ip_state === "user_net" ? net.guest_ips ?? [] : [];
+  const ips =
+    net.ip_state === "ok" || net.ip_state === "user_net" || net.ip_state === "arp"
+      ? net.guest_ips ?? []
+      : [];
   const sshHost = bridged ? ips[0] || "" : net.ssh_host || "127.0.0.1";
   const lanAllowed = net.lan_access !== false;
   const sshValue = bridged
@@ -396,6 +825,7 @@ function renderNetworkCard(vm) {
   kvRows(card, [
     {
       label: "模式",
+      cls: "val-net",
       value: bridged
         ? `桥接 (${net.bridge || "en0"})`
         : net.mode === "user"
@@ -403,19 +833,22 @@ function renderNetworkCard(vm) {
           : net.mode || "—",
     },
     ips.length
-      ? { label: "客户机 IP", value: ips.join(" · "), mono: true }
-      : { label: "客户机 IP", value: guestIpLine(vm) || "—" },
-    { label: "MAC", value: net.mac || "—", mono: true },
+      ? { label: "客户机 IP", value: ips.join(" · "), mono: true, cls: "val-net" }
+      : { label: "客户机 IP", value: guestIpLine(vm) || "—", cls: "val-net" },
+    { label: "MAC", value: net.mac || "—", mono: true, cls: "val-net" },
     {
       label: "SSH 转发",
       value: sshValue,
       mono: Boolean(ssh) || bridged,
+      cls: "val-port",
     },
     {
       label: "局域网访问",
       value: lanAllowed ? `已允许${vm.lan_ip ? ` · 本机 ${vm.lan_ip}` : ""}` : "仅回环",
+      cls: "val-net",
     },
   ]);
+  appendExtraNetworks(card, vm);
   const sshAddr = bridged ? (ips.length ? `${ips[0]}:22` : "") : ssh?.host_port ? `${sshHost}:${ssh.host_port}` : "";
   card.appendChild(
     connectionRow(
@@ -430,7 +863,7 @@ function renderNetworkCard(vm) {
   const vncAddr = vm.display?.vnc_port ? `${vncHost}:${vm.display.vnc_port}` : "";
   card.appendChild(connectionRow(vm, "vnc", "VNC", vncAddr, "未分配"));
   card.appendChild(
-    el("div", "card-detail", "改端口：只改冒号后的数字；留空或 0 表示自动分配，下次启动生效。"),
+    el("div", "card-detail", "改端口：只改冒号后的数字；端口分配后固定不变，只有手动修改才会变，重启虚拟机后生效。"),
   );
   const pending = state.portRestart.get(vm.id);
   if (pending?.size) {
@@ -444,6 +877,11 @@ function renderNetworkCard(vm) {
   if (net.ip_state === "user_net") {
     card.appendChild(
       el("div", "card-detail", "IP 由 QEMU 用户网络探测得到，不是客户机代理上报的"),
+    );
+  }
+  if (net.ip_state === "arp") {
+    card.appendChild(
+      el("div", "card-detail", "IP 由宿主机 ARP 表按 MAC 地址解析得到（客户机未上报代理信息）"),
     );
   }
   if (net.mode === "user") {
@@ -460,7 +898,8 @@ function renderNetworkCard(vm) {
       el(
         "div",
         "card-detail",
-        "网络模式：桥接，客户机直接获取局域网 IP；需要 socket_vmnet bridged 服务",
+        "网络模式：桥接，客户机从局域网 DHCP 获取自己的 IP，SSH 等客户机内服务直接连该 IP；" +
+          "VNC 仍由宿主机端口提供（网页控制台照常使用）；需要 socket_vmnet bridged 服务",
       ),
     );
   }
@@ -500,35 +939,29 @@ async function copyToClipboard(text, button) {
       }, 1200);
     }
   } else {
-    toast("复制失败，请手动选择地址", "error");
+    toast("复制失败，请手动选择并复制", "error");
   }
 }
 
 function parsePortInput(raw, start, end) {
   const text = String(raw ?? "").trim();
-  if (!text) return { port: 0 };
+  if (!text) return { error: `端口必须是 ${start}-${end}` };
   // 主机部分保持原样：只取最后一个冒号后的端口；也允许直接输入纯端口。
   const colon = text.lastIndexOf(":");
   const portText = colon >= 0 ? text.slice(colon + 1) : text;
   const port = Number(portText);
-  if (!Number.isInteger(port) || port < 0 || (port !== 0 && (port < start || port > end))) {
-    return { error: `端口必须是 0（自动）或 ${start}-${end}` };
+  if (!Number.isInteger(port) || port < start || port > end) {
+    return { error: `端口必须是 ${start}-${end}` };
   }
   return { port };
 }
 
 function currentPortState(vm, kind) {
   if (kind === "vnc") {
-    return {
-      port: vm.display?.vnc_port ?? 0,
-      auto: vm.display?.vnc_port_auto !== false,
-    };
+    return { port: vm.display?.vnc_port ?? 0 };
   }
   const ssh = (vm.network?.hostfwd ?? []).find((fwd) => fwd.guest_port === 22);
-  return {
-    port: ssh?.host_port ?? 0,
-    auto: vm.network?.ssh_port_auto !== false,
-  };
+  return { port: ssh?.host_port ?? 0 };
 }
 
 async function saveConnectionPort(vm, kind, input, errorEl, button) {
@@ -545,17 +978,15 @@ async function saveConnectionPort(vm, kind, input, errorEl, button) {
     return;
   }
   const current = currentPortState(vm, kind);
-  // 自动模式下原样保存当前端口不算“手动改”，否则一次无改动保存会把端口钉死。
-  if (current.auto && parsed.port === current.port) {
+  if (parsed.port === current.port) {
     markConnectionSaved(input);
-    toast("端口未修改（保持自动分配）", "info");
+    toast("端口未修改", "info");
     await refreshVMs(true);
     return;
   }
   button.disabled = true;
   input.closest(".conn-card").dataset.saving = "1";
   try {
-    // 自动模式下输入 0 或留空 → 继续自动；输入其他端口 → 手动钉死。
     const patch = kind === "vnc" ? { vnc_port: parsed.port } : { ssh_host_port: parsed.port };
     await api.patchVM(vm.id, patch);
     // 端口改动要被新起的 QEMU 进程采用：记下来，卡片里显示红字，启动/重启
@@ -573,7 +1004,7 @@ async function saveConnectionPort(vm, kind, input, errorEl, button) {
     // 旧卡片，红字提示要等到下一次刷新才出现。
     delete input.closest(".conn-card").dataset.saving;
     input.blur();
-    toast(parsed.port === 0 ? "已改为自动分配端口，下次启动生效" : "端口已保存，重启虚拟机后生效", "success");
+    toast("端口已保存，重启虚拟机后生效", "success");
     await refreshVMs(true);
   } catch (err) {
     errorEl.textContent = friendlyErrorMessage(err);
@@ -608,7 +1039,7 @@ function connectionRow(vm, kind, label, value, placeholder) {
   input.addEventListener("input", () => {
     input.dataset.dirty = input.value === input.dataset.initial ? "" : "1";
   });
-  input.title = `主机保持不变，只改冒号后的端口；留空或输入 0 改为自动分配（${start}-${end}）`;
+  input.title = `主机保持不变，只改冒号后的端口（${start}-${end}）；端口固定不变，改完重启虚拟机生效`;
   row.appendChild(input);
   const save = document.createElement("button");
   save.type = "button";
@@ -705,12 +1136,17 @@ function renderOverview(vm) {
     overviewBatch = document.createDocumentFragment();
   }
   try {
-    // 第一排：资源 2/3 + 备注 1/3；第二排：硬件 1/2 + 网络（含连接地址）1/2。
-    renderChartCard(vm);
-    renderNotesCard(vm);
-    renderHardwareCard(vm);
-    // 编辑端口期间整张网络卡保活，不能重建。
-    if (!keepConn) renderNetworkCard(vm);
+    if (vm.remote) {
+      // 远程 VMware 虚拟机：资源占用/硬件/网络都是本机 QEMU 语义，只给信息卡。
+      renderRemoteInfoCard(vm);
+    } else {
+      // 第一排：资源 2/3 + 备注 1/3；第二排：硬件 1/2 + 网络（含连接地址）1/2。
+      renderChartCard(vm);
+      renderNotesCard(vm);
+      renderHardwareCard(vm);
+      // 编辑端口期间整张网络卡保活，不能重建。
+      if (!keepConn) renderNetworkCard(vm);
+    }
     overviewTail = true;
   } finally {
     // 任何一张卡渲染抛错也要把批次状态收干净，否则后续重绘会一直往一个
@@ -735,28 +1171,74 @@ function renderOverview(vm) {
   if (pane) pane.scrollTop = sameVM ? prevTop : 0;
 }
 
+// 远程虚拟机信息卡：vmx 路径等宽展示（悬停看全文），VNC 状态说明控制台
+// 可用性。独占整行；远程 VM 的详情页只有这一张卡。
+function renderRemoteInfoCard(vm) {
+  const remote = vm.remote;
+  const card = el("div", "card card-remote");
+  card.appendChild(el("div", "card-label", "远程虚拟机信息"));
+  kvRows(card, [
+    { label: "远程主机", value: `${remote.host}:${remote.port ?? 22}`, mono: true, cls: "val-net" },
+    { label: "SSH 用户", value: remote.user || "—", cls: "val-net" },
+    { label: "vmx 路径", value: remote.vmx_path || "—", mono: true, title: remote.vmx_path || "", cls: "val-note" },
+    { label: "客户机类型", value: remote.guest_os || "—" },
+    {
+      label: "VNC",
+      value: remote.vnc_enabled ? `已开启 · 端口 ${remote.vnc_port ?? "—"}` : "未开启",
+      mono: Boolean(remote.vnc_enabled && remote.vnc_port),
+      cls: "val-port",
+    },
+    {
+      label: "磁盘",
+      value: remoteDiskText(remote.disk_count, remote.disk_used_bytes, remote.disk_total_bytes),
+      cls: "val-disk",
+    },
+  ]);
+  card.appendChild(
+    el(
+      "div",
+      "card-detail",
+      remote.vnc_enabled
+        ? "该虚拟机运行在远程主机上，启动/停止通过 SSH 调用 vmrun；网页控制台经服务端转发连接远程 VNC 端口。"
+        : "该虚拟机运行在远程主机上，启动/停止通过 SSH 调用 vmrun；vmx 未开启 VNC，无法在网页控制台查看画面。",
+    ),
+  );
+  appendOverview(card);
+}
+
 // 硬件与系统卡：运行状态在页头；这里把规格、每块磁盘、显示设备与剪贴板
 // 状态收进同一张定义列表，第二排占一半宽度。
 function renderHardwareCard(vm) {
   const card = el("div", "card card-hardware");
   card.appendChild(el("div", "card-label", "硬件与系统"));
   const disks = vm.disks ?? [];
+  const capacity = diskUsageText(totalDiskUsedBytes(vm), totalDiskBytes(vm));
   const rows = [
-    { label: "CPU", value: `${vm.cpus} vCPU` },
-    { label: "内存", value: `${vm.memory_mb} MiB` },
+    { label: "CPU", value: `${vm.cpus} vCPU`, cls: "val-cpu" },
+    { label: "内存", value: `${vm.memory_mb} MiB`, cls: "val-mem" },
     { label: "固件", value: firmwareLabel(vm) },
-    { label: "容量", value: `${disks.length} 块 · ${formatBytes(totalDiskBytes(vm))}` },
+    {
+      label: "容量",
+      value: `${disks.length} 块${capacity ? ` · ${capacity}` : ""}`,
+      cls: "val-disk",
+    },
   ];
   disks.forEach((disk, index) => {
     const kind = [disk.media, disk.format].filter(Boolean).join("/") || "—";
     const flags = [kind, disk.read_only ? "只读" : "", disk.missing ? "缺失" : ""].filter(
       Boolean,
     );
+    // 只给硬盘追加已用/总容量；光驱没有「已用」概念，保持原样。
+    const usage =
+      disk.media === "disk"
+        ? diskUsageText(disk.actual_size_bytes, disk.virtual_size_bytes)
+        : "";
     rows.push({
       label: `磁盘 ${index + 1}`,
-      value: `${diskBasename(disk.path)} · ${flags.join(" · ")}`,
+      value: `${diskBasename(disk.path)} · ${flags.join(" · ")}${usage ? ` · ${usage}` : ""}`,
       mono: true,
       title: disk.path || "",
+      cls: "val-disk",
     });
   });
   const display = vm.display ?? {};
@@ -767,8 +1249,8 @@ function renderHardwareCard(vm) {
     display.hardware ? ` · ${display.hardware}` : ""
   }`;
   rows.push(
-    { label: "VNC 地址", value: vnc, mono: Boolean(display.vnc_port) },
-    { label: "分辨率", value: resolution },
+    { label: "VNC 地址", value: vnc, mono: Boolean(display.vnc_port), cls: "val-port" },
+    { label: "分辨率", value: resolution, cls: "val-port" },
     { label: "输入", value: vm.input || "—" },
     { label: "音频", value: vm.audio ? "开启" : "关闭" },
   );
@@ -801,7 +1283,7 @@ function renderNotesCard(vm) {
   if (!notes.length) {
     card.appendChild(el("div", "card-detail", "暂无备注"));
   } else {
-    for (const line of notes) card.appendChild(el("div", "notes-line", line));
+    for (const line of notes) card.appendChild(el("div", "notes-line val-note", line));
   }
   appendOverview(card);
 }
@@ -908,20 +1390,25 @@ function renderWarnings(vm) {
 }
 
 // 页头工具栏：所有动作直接平铺，运行态/停止态用按钮的显隐与禁用表达。
+// 远程 VMware 虚拟机没有本机 QEMU 语义：设置/显示/剪贴板/日志整组隐藏，
+// 控制台只在 vmx 开了 VNC 时可用。
+const HIDDEN_FOR_REMOTE = new Set(["settings", "display", "clipboard", "logs"]);
+
 function setToolbarState(vm) {
   const support = stateSupports(vm);
   const isBusy = vm && state.busy.has(vm.id);
+  const remote = vm?.remote ?? null;
   const allowed = {
     start: support.stopped && !vm?.blocked,
     unblock: support.stopped && !!vm?.blocked,
     stop: support.running || support.external,
     "force-stop": support.running || support.external,
     restart: support.running,
-    display: support.running,
-    console: support.running,
-    clipboard: true,
-    settings: support.stopped || support.external,
-    logs: true,
+    display: support.running && !remote,
+    console: support.running && (!remote || (remote.vnc_enabled === true && remote.vnc_port > 0)),
+    clipboard: !remote,
+    settings: (support.stopped || support.external) && !remote,
+    logs: !remote,
     delete: support.stopped,
   };
   for (const button of refs.toolbar.querySelectorAll("button[data-action]")) {
@@ -935,6 +1422,10 @@ function setToolbarState(vm) {
     // The unblock button only exists for VMs whose import flagged unsupported
     // devices; a running VM cannot be patched, so hide it there too.
     if (action === "unblock") button.hidden = !(vm?.blocked && support.stopped);
+    // 远程 VM 隐藏整组本机专属按钮；控制台对未开 VNC 或端口非法/缺失的远程 VM 也直接隐藏。
+    if (HIDDEN_FOR_REMOTE.has(action)) button.hidden = Boolean(remote);
+    if (action === "console")
+      button.hidden = Boolean(remote && (remote.vnc_enabled !== true || !(remote.vnc_port > 0)));
     button.disabled = isBusy || !allowed[action];
     if (action === "start" && vm?.blocked) button.title = "该虚拟机首版禁止启动";
     else if (isBusy) button.title = "操作进行中";
@@ -958,10 +1449,15 @@ function renderDetail() {
   refs.statusText.textContent = meta.label;
   // 副标题只留短 ID、来源和运行时长，状态已由页头的胶囊承担。
   const sourceLabel =
-    { utm: "UTM 导入", portable: "便携导入", new: "新建" }[vm.source] ?? vm.source;
+    { utm: "UTM 导入", portable: "便携导入", new: "新建", "vmware-remote": "VMware 远程" }[
+      vm.source
+    ] ?? vm.source;
+  // 远程 VM 的 uptime_s 恒为 0，时长无意义；运行中只显示「运行」不带时长，本机 VM 逻辑不变。
   const runText =
     vm.state === "running"
-      ? `运行 ${formatUptime(vm.uptime_s)}`
+      ? vm.remote
+        ? "运行"
+        : `运行 ${formatUptime(vm.uptime_s)}`
       : vm.state === "external"
         ? "外部占用"
         : "未运行";
@@ -1033,6 +1529,44 @@ function announcePortChanges(result) {
   }
 }
 
+// 动作确认文案：本地虚拟机沿用原文案（启动本机虚拟机不弹确认）；远程虚拟机
+// 的启动/停止/重启/强制停止全部弹确认，并带上主机名，避免误动另一台机器上
+// 正在服役的虚拟机。
+function actionConfirmText(vm, action) {
+  const host = vm.remote?.host;
+  if (host) {
+    switch (action) {
+      case "start":
+        return `确认在远程主机 ${host} 上启动远程虚拟机「${vm.name}」？`;
+      case "stop":
+        return `确认在远程主机 ${host} 上停止远程虚拟机「${vm.name}」？客户机里正在运行的任务会被中断。`;
+      case "force-stop":
+        return `确认在远程主机 ${host} 上强制停止远程虚拟机「${vm.name}」？可能丢失客户机数据。`;
+      case "restart":
+        return `确认在远程主机 ${host} 上重启远程虚拟机「${vm.name}」？`;
+    }
+    return null;
+  }
+  switch (action) {
+    case "stop":
+      return `确定停止「${vm.name}」？客户机里正在运行的任务会被中断。`;
+    case "force-stop":
+      return `确定强制停止「${vm.name}」？可能丢失客户机数据。`;
+    case "restart":
+      return `确定重启「${vm.name}」？`;
+  }
+  return null;
+}
+
+// 动作完成 toast：远程 VM 带主机名，让用户确认操作确实发生在远端。
+function actionDoneText(vm, action) {
+  const verb = { start: "启动", stop: "停止", "force-stop": "强制停止", restart: "重启" }[
+    action
+  ] ?? action;
+  if (vm.remote) return `已在 ${vm.remote.host} 上${verb} ${vm.name}`;
+  return `已${verb}${action === "start" ? "并打开显示 " : " "}${vm.name}`;
+}
+
 async function runAction(action) {
   const vm = currentVM();
   if (!vm || state.busy.has(vm.id)) return;
@@ -1040,8 +1574,8 @@ async function runAction(action) {
     toast("该虚拟机被外部进程占用，管理器无法停止它", "info");
     return;
   }
-  if (action === "force-stop" && !globalThis.confirm(`确定强制停止「${vm.name}」？可能丢失客户机数据。`)) return;
-  if (action === "restart" && !globalThis.confirm(`确定重启「${vm.name}」？`)) return;
+  const confirmText = actionConfirmText(vm, action);
+  if (confirmText && !globalThis.confirm(confirmText)) return;
 
   state.busy.add(vm.id);
   renderDetail();
@@ -1049,18 +1583,18 @@ async function runAction(action) {
     if (action === "start") {
       const result = await api.start(vm.id);
       state.portRestart.delete(vm.id);
-      toast(`已启动并打开显示 ${vm.name}`, "success");
+      toast(actionDoneText(vm, action), "success");
       announcePortChanges(result);
     } else if (action === "stop") {
       await api.stop(vm.id);
-      toast(`已停止 ${vm.name}`, "success");
+      toast(actionDoneText(vm, action), "success");
     } else if (action === "force-stop") {
       await api.forceStop(vm.id);
-      toast(`已强制停止 ${vm.name}`, "success");
+      toast(actionDoneText(vm, action), "success");
     } else if (action === "restart") {
       const result = await api.restart(vm.id);
       state.portRestart.delete(vm.id);
-      toast(`已重启 ${vm.name}`, "success");
+      toast(actionDoneText(vm, action), "success");
       announcePortChanges(result);
     } else if (action === "display") {
       const result = await api.display(vm.id);
@@ -1285,17 +1819,19 @@ function ensureSelectValue(select, value, label) {
   select.value = text;
 }
 
-// fillPortSelect keeps "自动分配" first and adds every port in the range.
+// fillPortSelect 填充端口下拉：已有端口直接选中（固定不变，只有手动改才变）；
+// 只有尚未分配（current <= 0）时才提供 0 = 自动分配（首次启动时选一个）。
 function fillPortSelect(select, start, end, current, autoLabel) {
   clear(select);
-  select.appendChild(option("0", autoLabel ?? "自动分配"));
+  const value = Number(current) || 0;
+  if (value <= 0) select.appendChild(option("0", autoLabel ?? "自动分配"));
   for (let port = start; port <= end; port += 1) {
     select.appendChild(option(String(port), String(port)));
   }
-  if (current && (!Number(current) || Number(current) < start || Number(current) > end)) {
-    select.appendChild(option(String(current), String(current)));
+  if (value > 0 && (value < start || value > end)) {
+    select.appendChild(option(String(value), String(value)));
   }
-  select.value = String(current || 0);
+  select.value = String(value);
 }
 
 async function loadProfiles() {
@@ -1355,7 +1891,7 @@ async function openCreate() {
   state.profiles = [];
   refs.createFree.textContent = "读取中…";
   refs.createForm.reset();
-  fillPortSelect($("create-vnc"), ...PORT_RANGES.vnc, 0);
+  fillPortSelect($("create-vnc"), ...PORT_RANGES.vnc, 0, "自动分配（创建时选定，之后固定）");
   clear(refs.createISO);
   refs.createISO.appendChild(option("", "不使用 ISO"));
   clear(refs.createProfile);
@@ -1450,6 +1986,159 @@ function renderDiskList(vm) {
   }
 }
 
+/* ------------------------ settings: disk / network ---------------------- */
+
+// 新增硬盘/网卡只允许停止（含错误）状态，与后端 409 判定一致。
+function settingsVmStopped(vm) {
+  return stateSupports(vm).stopped;
+}
+
+function syncAddDiskState(vm) {
+  const stopped = settingsVmStopped(vm);
+  refs.btnAddDisk.disabled = !stopped;
+  refs.addDiskSize.disabled = !stopped;
+  refs.addDiskInterface.disabled = !stopped;
+  refs.addDiskHint.hidden = stopped;
+}
+
+function hasBridgedNetwork(vm) {
+  if (vm.network?.mode === "bridged") return true;
+  return (vm.extra_networks ?? []).some((net) => net.mode === "bridged");
+}
+
+function syncAddNetworkState(vm) {
+  const stopped = settingsVmStopped(vm);
+  const bridged = hasBridgedNetwork(vm);
+  const select = refs.addNetMode;
+  const bridgedOption = select.querySelector('option[value="bridged"]');
+  if (bridgedOption) bridgedOption.disabled = bridged;
+  // 已有桥接网卡时默认（并只能）新增 user 网卡，否则默认 bridged。
+  select.value = bridged ? "user" : "bridged";
+  select.disabled = !stopped;
+  refs.btnAddNetwork.disabled = !stopped;
+  refs.addNetHint.hidden = stopped;
+  refs.addNetLimit.hidden = !bridged;
+}
+
+function extraNetModeText(net) {
+  if (net.mode === "bridged") return `桥接 (${net.bridge || "en0"})`;
+  if (net.mode === "user") return "user (NAT)";
+  return net.mode || "—";
+}
+
+function renderExtraNets(vm) {
+  const container = refs.settingsExtraNets;
+  clear(container);
+  const extras = vm.extra_networks ?? [];
+  if (!extras.length) {
+    container.appendChild(el("div", "hint", "暂无额外网卡"));
+    return;
+  }
+  const stopped = settingsVmStopped(vm);
+  extras.forEach((net, index) => {
+    const row = el("div", "net-row");
+    const info = el("div", "net-info");
+    info.appendChild(el("span", "net-mode", `网卡 ${index + 2} · ${extraNetModeText(net)}`));
+    info.appendChild(el("span", "net-mac mono", net.mac || "—"));
+    row.appendChild(info);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "subtle";
+    remove.dataset.removeNet = String(index);
+    remove.textContent = "删除";
+    remove.disabled = !stopped;
+    remove.title = stopped ? "删除这块额外网卡" : "虚拟机运行中，停止后才能删除";
+    remove.addEventListener("click", () => removeExtraNetwork(vm.id, index));
+    row.appendChild(remove);
+    container.appendChild(row);
+  });
+}
+
+// 新增/删除硬盘或网卡成功后保持设置窗口打开：用接口返回的最新视图刷新
+// 磁盘/网卡区域，保留用户在同一窗口里尚未保存的其他字段。提示「下次启动
+// 生效」是因为新增项只在下次启动时挂入。
+async function afterSettingsMutation(updated, message) {
+  const draft = state.settingsDraft;
+  if (draft && updated) {
+    draft.disks = updated.disks ?? [];
+    draft.extra_networks = updated.extra_networks ?? [];
+    draft.network = updated.network ?? draft.network;
+    renderDiskList(draft);
+    renderExtraNets(draft);
+    syncAddDiskState(draft);
+    syncAddNetworkState(draft);
+  }
+  toast(message, "success");
+  await refreshVMs(true);
+}
+
+async function addDiskClick() {
+  const vm = state.settingsDraft ?? currentVM();
+  if (!vm) return;
+  const size = Number(refs.addDiskSize.value);
+  if (!Number.isInteger(size) || size < 1 || size > 2048) {
+    showError(new Error("硬盘容量需为 1-2048 之间的整数（GiB）"));
+    refs.addDiskSize.focus();
+    return;
+  }
+  const iface = refs.addDiskInterface.value || "virtio";
+  refs.btnAddDisk.disabled = true;
+  try {
+    const updated = await api.addDisk(vm.id, { size_gb: size, interface: iface });
+    await afterSettingsMutation(updated, "已新增硬盘，下次启动生效");
+  } catch (err) {
+    showError(err);
+    refs.btnAddDisk.disabled = !settingsVmStopped(vm);
+  }
+}
+
+async function addNetworkClick() {
+  const vm = state.settingsDraft ?? currentVM();
+  if (!vm) return;
+  const mode = refs.addNetMode.value;
+  if (mode !== "bridged" && mode !== "user") {
+    showError(new Error("请选择网卡模式"));
+    return;
+  }
+  refs.btnAddNetwork.disabled = true;
+  try {
+    const updated = await api.addNetwork(vm.id, { mode });
+    await afterSettingsMutation(updated, "已新增网卡，下次启动生效");
+  } catch (err) {
+    showError(err);
+    refs.btnAddNetwork.disabled = !settingsVmStopped(vm);
+  }
+}
+
+async function removeExtraNetwork(vmId, index) {
+  const vm = state.settingsDraft ?? currentVM();
+  if (!vm) return;
+  const button = refs.settingsExtraNets.querySelector(`button[data-remove-net="${index}"]`);
+  if (button) button.disabled = true;
+  try {
+    const updated = await api.removeNetwork(vmId, index);
+    await afterSettingsMutation(updated, "已删除网卡，下次启动生效");
+  } catch (err) {
+    showError(err);
+    if (button) button.disabled = !settingsVmStopped(vm);
+  }
+}
+
+// 分组输入框的候选列表：当前列表里所有非空分组，去重后按中文排序。
+function fillGroupOptions() {
+  const datalist = $("settings-group-options");
+  if (!datalist) return;
+  const names = Array.from(new Set(state.vms.map(groupNameOf).filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b, "zh-Hans-CN"),
+  );
+  clear(datalist);
+  for (const name of names) {
+    const option = document.createElement("option");
+    option.value = name;
+    datalist.appendChild(option);
+  }
+}
+
 async function openSettings() {
   const vm = currentVM();
   if (!vm) return;
@@ -1459,6 +2148,8 @@ async function openSettings() {
 
   refs.settingsTitle.textContent = vm.name;
   $("settings-name").value = vm.name;
+  $("settings-group").value = vm.group ?? "";
+  fillGroupOptions();
   ensureSelectValue($("settings-memory"), vm.memory_mb, `${Math.round(vm.memory_mb / 1024)} GiB`);
   ensureSelectValue($("settings-cpus"), vm.cpus);
   ensureSelectValue($("settings-cpu-model"), vm.cpu_model || "host");
@@ -1470,12 +2161,11 @@ async function openSettings() {
     `${vm.display?.xres ?? 1280} × ${vm.display?.yres ?? 800}`,
   );
   const vncPort = vm.display?.vnc_port ?? 0;
-  const vncAuto = vm.display?.vnc_port_auto !== false;
   fillPortSelect(
     $("settings-vnc"),
     ...PORT_RANGES.vnc,
-    vncAuto ? 0 : vncPort,
-    vncAuto && vncPort ? `自动分配（当前 ${vncPort}）` : "自动分配",
+    vncPort,
+    "未分配（首次启动时自动选择）",
   );
   $("settings-input").value = vm.input || "usb";
   $("settings-audio").checked = Boolean(vm.audio);
@@ -1488,12 +2178,11 @@ async function openSettings() {
   $("settings-ssh").checked = Boolean(ssh);
   $("settings-ssh").disabled = bridged || !vm.network;
   const sshPort = ssh?.host_port ?? 0;
-  const sshAuto = vm.network?.ssh_port_auto !== false;
   fillPortSelect(
     $("settings-ssh-port"),
     ...PORT_RANGES.ssh,
-    sshAuto ? 0 : sshPort,
-    sshAuto && sshPort ? `自动分配（当前 ${sshPort}）` : "自动分配",
+    sshPort,
+    "未分配（首次启动时自动选择）",
   );
   $("settings-ssh-port").disabled = bridged || !$("settings-ssh").checked;
   syncSettingsNetworkMode();
@@ -1504,6 +2193,13 @@ async function openSettings() {
   refs.bootWrap.hidden = !vm.profile;
   refs.bootMode.value = (vm.disks ?? []).some((disk) => disk.media === "cdrom") ? "install" : "run";
   renderDiskList(vm);
+  // 新增硬盘表单：每次打开重置为默认值；运行中禁用并给出提示。
+  refs.addDiskSize.value = "20";
+  refs.addDiskInterface.value = "virtio";
+  syncAddDiskState(vm);
+  // 额外网卡列表与新增表单；已有桥接网卡时默认选 user 并禁用 bridged 选项。
+  renderExtraNets(vm);
+  syncAddNetworkState(vm);
 
   const currentCD = (vm.disks ?? []).find((disk) => disk.media === "cdrom")?.path || "";
   fillISOSelect(refs.settingsCD, currentCD, "settings");
@@ -1546,7 +2242,8 @@ function clipboardStatusText(vm) {
 // the selected VM's run state changed; the (id, state) key makes repeated
 // renders from the 2 s list poll a no-op.
 async function refreshClipboardInfo(vm) {
-  const key = clipboardKey(vm);
+  // 远程 VMware 虚拟机没有 spice 剪贴板通道，按空键处理，不发查询请求。
+  const key = vm && !vm.remote ? clipboardKey(vm) : "";
   if (!key) {
     state.clipboardKey = "";
     state.clipboardLoadingKey = "";
@@ -1622,6 +2319,7 @@ function readSettingsForm(vm) {
   const cdValue = refs.settingsCD.value;
   return {
     name: $("settings-name").value.trim(),
+    group: $("settings-group").value.trim(),
     memory_mb: Number($("settings-memory").value),
     cpus: Number($("settings-cpus").value),
     cpu_model: $("settings-cpu-model").value.trim(),
@@ -1632,7 +2330,7 @@ function readSettingsForm(vm) {
     input: $("settings-input").value,
     audio: $("settings-audio").checked,
     ssh_forward: sshChecked,
-    // 0 表示“改回自动分配”：后端清掉手动标记但保留当前端口号。
+    // 已分配的端口固定不变，前端不会发 0；只有尚未分配时才保留 0（首次启动时选端口）。
     ssh_host_port: sshChecked ? Number($("settings-ssh-port").value) : null,
     boot_mode: refs.bootWrap.hidden ? null : refs.bootMode.value,
     lan_access: vm.network ? $("settings-lan-access").checked : null,
@@ -1684,12 +2382,18 @@ async function submitSettings(event) {
     showError(new Error("备注合计不能超过 2000 字"));
     return;
   }
+  // 分组按字符数（码点）计，与后端 rune 计数一致。
+  if (Array.from(current.group).length > 40) {
+    showError(new Error("分组不能超过 40 字"));
+    return;
+  }
 
   // 差量 PATCH：只发与打开弹窗时基线不同的字段。这样运行中的虚拟机只改
-  // 备注时 body 恰为 {"notes":[...]}，不会携带停机字段而被后端 409。
+  // 备注/分组时 body 只含热字段，不会携带停机字段而被后端 409。
   const patch = {};
   for (const key of [
     "name",
+    "group",
     "memory_mb",
     "cpus",
     "cpu_model",
@@ -1724,13 +2428,10 @@ async function submitSettings(event) {
   state.settingsSaving = true;
   try {
     await api.patchVM(vm.id, patch);
-    // 备注即时生效，notes-only 的差量按实际生效时机提示，其余仍需下次启动。
-    toast(
-      "notes" in patch && Object.keys(patch).length === 1
-        ? "备注已保存"
-        : "设置已保存，下次启动生效",
-      "success",
-    );
+    // 备注与分组即时生效；只改了这两类字段时按实际生效时机提示，其余仍需下次启动。
+    const patchKeys = Object.keys(patch);
+    const hotOnly = patchKeys.every((key) => key === "notes" || key === "group");
+    toast(hotOnly ? "已保存" : "设置已保存，下次启动生效", "success");
     closeDialog(refs.settingsDialog);
     state.settingsDraft = null;
     state.settingsInitial = null;
@@ -1943,7 +2644,12 @@ function fillDeletePaths(vm) {
 function openDelete() {
   const vm = currentVM();
   if (!vm) return;
+  const remote = vm.remote ?? null;
   state.deleteDraft = vm;
+  // 远程虚拟机的「删除」只是移出列表：标题与按钮换文案，磁盘勾选区整块隐藏。
+  refs.deleteDialog.querySelector("h2").textContent = remote ? "移出列表" : "删除虚拟机";
+  refs.deleteButton.textContent = remote ? "移出列表" : "删除";
+  refs.deleteDisksWrap.hidden = Boolean(remote);
   clear(refs.deleteInfo);
   refs.deleteInfo.appendChild(el("div", "delete-name", vm.name));
   refs.deleteInfo.appendChild(el("div", "muted", vm.id));
@@ -1951,11 +2657,19 @@ function openDelete() {
     el(
       "div",
       "muted",
-      `来源：${{ utm: "UTM 导入", portable: "便携目录导入", new: "管理器新建" }[vm.source] ?? vm.source}`,
+      `来源：${
+        {
+          utm: "UTM 导入",
+          portable: "便携目录导入",
+          new: "管理器新建",
+          "vmware-remote": "VMware 远程",
+        }[vm.source] ?? vm.source
+      }${remote ? `（${remote.host}）` : ""}`,
     ),
   );
-  refs.deleteNote.textContent =
-    vm.source === "utm"
+  refs.deleteNote.textContent = remote
+    ? "仅从本列表移除，不影响 Win 机器上的虚拟机文件。"
+    : vm.source === "utm"
       ? "默认只移除管理器记录；勾选后删除整个 UTM bundle 目录（含其中的磁盘文件），不可恢复。"
       : vm.source === "portable"
         ? "默认只移除管理器记录；勾选后逐个删除引用的磁盘文件（目录保留），不可恢复。"
@@ -2002,7 +2716,7 @@ async function submitDelete() {
     await api.deleteVM(vm.id, deleteDisks, localToken);
     if (refs.deleteRemember.checked) localStorage.setItem(LOCAL_TOKEN_KEY, localToken);
     else localStorage.removeItem(LOCAL_TOKEN_KEY);
-    toast(`已删除 ${vm.name}`, "success");
+    toast(vm.remote ? `已从列表移除 ${vm.name}` : `已删除 ${vm.name}`, "success");
     closeDialog(refs.deleteDialog);
     state.deleteDraft = null;
     if (state.selectedId === vm.id) state.selectedId = null;
@@ -2060,6 +2774,171 @@ async function submitUnblock() {
   }
 }
 
+/* -------------------------- VMware 远程同步 ---------------------------- */
+
+// 同步入口：总是先弹出配置与说明弹窗。已配置过的主机预填原值，首次使用
+// 端口 22、用户留空；保存成功后自动触发第一次同步。
+async function onRemoteSyncClick() {
+  let remote = null;
+  try {
+    remote = (await api.remotes())?.remote ?? null;
+  } catch (err) {
+    showError(err);
+    return;
+  }
+  fillRemoteForm(remote ?? { host: "", port: 22, user: "" });
+  // 准备信息失败不影响填写配置，但要在提示区给出原因。
+  try {
+    await loadRemoteSetupInfo();
+  } catch (err) {
+    clear(refs.remoteSetupSteps);
+    refs.remoteSetupSteps.appendChild(
+      el("p", "hint", `读取远程主机准备信息失败：${friendlyErrorMessage(err)}`),
+    );
+    // 清掉上次打开残留的公钥与脚本清单，避免误导用户下载旧内容。
+    clear(refs.remoteSetupKeys);
+    clear(refs.remoteSetupScripts);
+  }
+  openDialog(refs.remoteDialog);
+  refs.remoteHost.focus();
+}
+
+function fillRemoteForm(remote) {
+  refs.remoteHost.value = remote.host ?? "";
+  refs.remotePort.value = String(remote.port ?? 22);
+  refs.remoteUser.value = remote.user ?? "";
+  refs.remoteSave.disabled = false;
+}
+
+// 准备信息：步骤、本机公钥（带复制）、脚本清单（带下载链接）。全部用
+// textContent 写入，公钥内容与步骤里可能含任意字符，绝不拼 innerHTML。
+async function loadRemoteSetupInfo() {
+  const info = await api.remoteSetupInfo();
+  renderRemoteSetup(info);
+  return info;
+}
+
+function renderRemoteSetup(info) {
+  const steps = refs.remoteSetupSteps;
+  clear(steps);
+  const stepList = info?.steps ?? [];
+  if (stepList.length) {
+    const ol = document.createElement("ol");
+    ol.className = "setup-step-list";
+    for (const step of stepList) ol.appendChild(el("li", "", step));
+    steps.appendChild(ol);
+  } else {
+    steps.appendChild(el("p", "hint", "暂无准备步骤。"));
+  }
+
+  const keys = refs.remoteSetupKeys;
+  clear(keys);
+  const publicKeys = info?.public_keys ?? [];
+  if (!publicKeys.length) {
+    keys.appendChild(
+      el(
+        "p",
+        "hint",
+        "本机没有找到 SSH 公钥（~/.ssh/id_ed25519.pub、id_ecdsa.pub、id_rsa.pub）。请先在本机终端执行 ssh-keygen -t ed25519 生成密钥，再把公钥内容配置到 Windows 主机。",
+      ),
+    );
+  } else {
+    for (const key of publicKeys) {
+      const item = el("div", "setup-key");
+      const head = el("div", "setup-key-head");
+      head.appendChild(el("span", "setup-key-path mono", key.path || ""));
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "subtle";
+      copy.textContent = "复制";
+      copy.addEventListener("click", () => copyToClipboard(key.content || "", copy));
+      head.appendChild(copy);
+      item.appendChild(head);
+      item.appendChild(el("pre", "setup-key-content", key.content || ""));
+      keys.appendChild(item);
+    }
+  }
+
+  const scripts = refs.remoteSetupScripts;
+  clear(scripts);
+  const scriptList = info?.scripts ?? [];
+  if (!scriptList.length) {
+    scripts.appendChild(el("p", "hint", "暂无脚本清单。"));
+  } else {
+    for (const script of scriptList) {
+      const item = el("div", "setup-script");
+      const head = el("div", "setup-script-head");
+      head.appendChild(el("span", "setup-script-name mono", script.name || ""));
+      const link = document.createElement("a");
+      link.href = script.url || "#";
+      link.download = script.name || "";
+      link.textContent = "下载";
+      head.appendChild(link);
+      item.appendChild(head);
+      item.appendChild(el("div", "setup-script-purpose", script.purpose || ""));
+      scripts.appendChild(item);
+    }
+  }
+}
+
+async function submitRemoteConfig(event) {
+  event.preventDefault();
+  const host = refs.remoteHost.value.trim();
+  const user = refs.remoteUser.value.trim();
+  const port = Number.parseInt(refs.remotePort.value, 10);
+  if (!host) {
+    toast("请填写远程主机地址", "error");
+    refs.remoteHost.focus();
+    return;
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    toast("SSH 端口需为 1-65535 的整数", "error");
+    refs.remotePort.focus();
+    return;
+  }
+  if (!user) {
+    toast("请填写 SSH 用户名", "error");
+    refs.remoteUser.focus();
+    return;
+  }
+  refs.remoteSave.disabled = true;
+  try {
+    await api.saveRemote({ host, port, user });
+    closeDialog(refs.remoteDialog);
+    await runRemoteSync();
+  } catch (err) {
+    showError(err);
+    refs.remoteSave.disabled = false;
+  }
+}
+
+// 同步期间按钮进入忙碌态；后端出错时返回中文 error 字段，直接展示原文。
+async function runRemoteSync() {
+  if (state.remoteSyncing) return;
+  state.remoteSyncing = true;
+  const original = refs.remoteSync.textContent;
+  refs.remoteSync.disabled = true;
+  refs.remoteSync.textContent = "同步中…";
+  try {
+    const result = await api.syncRemote();
+    if (result?.error) {
+      toast(result.error, "error");
+      return;
+    }
+    const total = result?.total ?? 0;
+    const imported = result?.imported ?? 0;
+    const updated = result?.updated ?? 0;
+    toast(`同步完成：共 ${total} 台，新增 ${imported} 台，更新 ${updated} 台`, "success");
+    await refreshVMs(true);
+  } catch (err) {
+    showError(err);
+  } finally {
+    state.remoteSyncing = false;
+    refs.remoteSync.disabled = false;
+    refs.remoteSync.textContent = original;
+  }
+}
+
 /* ------------------------------- events ------------------------------- */
 
 function bindEvents() {
@@ -2070,11 +2949,17 @@ function bindEvents() {
   });
   refs.btnCreate.addEventListener("click", openCreate);
   refs.btnImport.addEventListener("click", openImport);
+  refs.btnGroups.addEventListener("click", openGroupsDialog);
+  refs.groupsSave.addEventListener("click", saveGroupsDialog);
+  refs.btnAddDisk.addEventListener("click", addDiskClick);
+  refs.btnAddNetwork.addEventListener("click", addNetworkClick);
   refs.createForm.addEventListener("submit", submitCreate);
   refs.createProfile.addEventListener("change", applyProfileSelection);
   refs.createISOScan.addEventListener("click", scanCreateISOs);
   refs.importScan.addEventListener("click", scanImport);
   refs.importSelected.addEventListener("click", submitImport);
+  refs.remoteSync.addEventListener("click", onRemoteSyncClick);
+  refs.remoteForm.addEventListener("submit", submitRemoteConfig);
   refs.settingsForm.addEventListener("submit", submitSettings);
   $("settings-net-mode").addEventListener("change", syncSettingsNetworkMode);
   $("settings-ssh").addEventListener("change", syncSettingsNetworkMode);
@@ -2123,8 +3008,16 @@ function bindEvents() {
   }
 }
 
+// 页面打开/回到前台时静默触发一次远程探针刷新；未配置远程主机时后端返回
+// 400，按失败静默处理，不弹错。服务端另有 30 秒后台刷新兜底。
+const refreshRemoteQuiet = createRemoteRefresher(
+  () => api.refreshRemote(),
+  () => refreshVMs(),
+);
+
 async function init() {
   applyTheme(localStorage.getItem("qm-theme") || "system");
+  initSidebarResizer();
   bindEvents();
   const [health, system, vms] = await Promise.allSettled([
     api.health(),
@@ -2139,6 +3032,12 @@ async function init() {
   state.listTimer = setInterval(() => {
     if (!document.hidden) refreshVMs();
   }, 2000);
+
+  void refreshRemoteQuiet();
+  // 切回标签页时也刷新一次；10 秒节流避免反复切换时频繁请求。
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void refreshRemoteQuiet(10000);
+  });
 }
 
 init();

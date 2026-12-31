@@ -2,7 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,6 +92,93 @@ func TestServeHelpDoesNotStart(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "qemu-manager serve") {
 		t.Fatalf("unexpected usage: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "已弃用") {
+		t.Fatalf("serve usage must document deprecated TLS flags: %q", out.String())
+	}
+}
+
+func TestServeIgnoresLegacyTLSFlagAndServesHTTP(t *testing.T) {
+	stateDir := t.TempDir()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release port: %v", err)
+	}
+	args := []string{
+		"--listen", addr,
+		"--tls",
+		"--no-auto-qemu",
+		"--data", stateDir,
+		"--vms-dir", filepath.Join(stateDir, "vms"),
+		"--utm-root", stateDir,
+		"--qemu-bin", "/bin/sh",
+		"--qemu-img", "/bin/sh",
+	}
+	cfg, err := loadConfig(args)
+	if err != nil {
+		t.Fatalf("loadConfig with legacy --tls: %v", err)
+	}
+	if !cfg.TLS {
+		t.Fatal("legacy --tls should still be parsed into cfg.TLS")
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, &cfg, logger, io.Discard)
+	}()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	healthURL := "http://" + addr + "/api/health"
+	deadline := time.Now().Add(10 * time.Second)
+	var resp *http.Response
+	var getErr error
+	for time.Now().Before(deadline) {
+		resp, getErr = client.Get(healthURL)
+		if getErr == nil {
+			break
+		}
+		select {
+		case serveErr := <-done:
+			t.Fatalf("serve exited early: %v\nlogs:\n%s", serveErr, logBuf.String())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if getErr != nil {
+		cancel()
+		t.Fatalf("GET %s: %v\nlogs:\n%s", healthURL, getErr, logBuf.String())
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("health status = %d, want %d\nlogs:\n%s", resp.StatusCode, http.StatusOK, logBuf.String())
+	}
+	if resp.Request.URL.Scheme != "http" {
+		cancel()
+		t.Fatalf("scheme = %q, want http", resp.Request.URL.Scheme)
+	}
+	cancel()
+	select {
+	case serveErr := <-done:
+		if serveErr != nil {
+			t.Fatalf("serve: %v\nlogs:\n%s", serveErr, logBuf.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop after cancel")
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "忽略 TLS") {
+		t.Fatalf("missing TLS-ignored warning in logs:\n%s", logs)
+	}
+	if strings.Contains(logs, "scheme=https") {
+		t.Fatalf("logs must report http scheme only:\n%s", logs)
 	}
 }
 
@@ -291,7 +383,7 @@ func TestInstallServiceDryRun(t *testing.T) {
 	}
 }
 
-func TestInstallServiceDefaultsToExternalTLS(t *testing.T) {
+func TestInstallServiceDefaultsToExternalHTTP(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("install-service 的 LaunchAgent plist 默认值仅 macOS 实现（service.go:54）")
 	}
@@ -307,11 +399,32 @@ func TestInstallServiceDefaultsToExternalTLS(t *testing.T) {
 	for _, want := range []string{
 		"<string>--listen</string>",
 		"<string>0.0.0.0:8787</string>",
-		"<string>--tls</string>",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("external default plist missing %q\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "<string>--tls") {
+		t.Fatalf("external default plist must not contain --tls\n%s", text)
+	}
+	// Legacy --tls passed to install-service must still be accepted, ignored,
+	// and never written into ProgramArguments.
+	var legacyOut, legacyErr bytes.Buffer
+	legacyArgs := append(append([]string{}, args...), "--tls")
+	if code := run(legacyArgs, &legacyOut, &legacyErr); code != exitOK {
+		t.Fatalf("legacy --tls exit = %d stderr=%s", code, legacyErr.String())
+	}
+	legacyText := legacyOut.String()
+	for _, want := range []string{
+		"<string>--listen</string>",
+		"<string>0.0.0.0:8787</string>",
+	} {
+		if !strings.Contains(legacyText, want) {
+			t.Fatalf("legacy --tls default plist missing %q\n%s", want, legacyText)
+		}
+	}
+	if strings.Contains(legacyText, "<string>--tls") {
+		t.Fatalf("legacy --tls must not be written into plist\n%s", legacyText)
 	}
 }
 

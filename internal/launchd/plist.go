@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	qmconfig "qemu-manager/internal/config"
 )
 
 const (
@@ -35,10 +33,6 @@ const (
 type Config struct {
 	BinPath    string
 	Addr       string
-	TLS        bool
-	TLSCert    string
-	TLSKey     string
-	TLSHosts   []string
 	StateDir   string
 	UTMRoot    string
 	ConfigPath string
@@ -60,9 +54,8 @@ func (c Config) withDefaults() (Config, error) {
 		c.UID = os.Getuid()
 	}
 	if c.Addr == "" {
-		// The agent default is external access, which mandates TLS.
+		// The agent default is external access over plain HTTP.
 		c.Addr = DefaultAddr
-		c.TLS = true
 	}
 	if c.WorkDir == "" {
 		c.WorkDir = DefaultWorkDir
@@ -101,24 +94,13 @@ func validateBase(c Config) error {
 	if c.WorkDir == "" || !filepath.IsAbs(c.WorkDir) {
 		return fmt.Errorf("working directory must be absolute, got %q", c.WorkDir)
 	}
-	host, portStr, err := net.SplitHostPort(c.Addr)
+	_, portStr, err := net.SplitHostPort(c.Addr)
 	if err != nil {
 		return fmt.Errorf("invalid addr %q: %w", c.Addr, err)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("invalid addr port %q", portStr)
-	}
-	if !qmconfig.IsLoopbackHost(host) && !c.TLS {
-		return fmt.Errorf("非回环监听 %q 必须启用 TLS", c.Addr)
-	}
-	if (c.TLSCert == "") != (c.TLSKey == "") {
-		return fmt.Errorf("TLS 证书与私钥必须同时提供或同时留空")
-	}
-	for _, name := range c.TLSHosts {
-		if !qmconfig.ValidDNSName(name) {
-			return fmt.Errorf("tls host %q 不是合法的 DNS 名", name)
-		}
 	}
 	return nil
 }
@@ -181,18 +163,6 @@ func Render(c Config) ([]byte, error) {
 		args = append(args, "--config", resolved.ConfigPath)
 	} else {
 		args = append(args, "--listen", resolved.Addr)
-		if resolved.TLS {
-			args = append(args, "--tls")
-			if resolved.TLSCert != "" {
-				args = append(args, "--tls-cert", resolved.TLSCert)
-			}
-			if resolved.TLSKey != "" {
-				args = append(args, "--tls-key", resolved.TLSKey)
-			}
-			for _, host := range resolved.TLSHosts {
-				args = append(args, "--tls-host", host)
-			}
-		}
 		args = append(args,
 			"--data", resolved.StateDir,
 			"--utm-root", resolved.UTMRoot,

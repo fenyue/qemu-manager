@@ -55,6 +55,9 @@ const (
 	// (the `info usernet` connection table or a verified SSH host-forward)
 	// instead of one reported by the guest agent.
 	IPStateUserNet = "user_net"
+	// IPStateARP marks a bridged guest's address resolved from the host ARP
+	// table by MAC when QGA had no usable answer. User-NAT guests never use it.
+	IPStateARP = "arp"
 	// IPStateProbing marks the first userNetProbeWindow after a VM was first
 	// seen running, while QGA and the user network have no answer yet. The UI
 	// shows "probing" instead of concluding that no agent is installed.
@@ -87,8 +90,12 @@ type Runtime struct {
 	// QGAEndpoint is the guest-agent chardev DSN LaunchPlan produced
 	// ("unix:<path>" or "tcp:<host:port>"); empty means no QGA channel.
 	QGAEndpoint string
-	proc        *Process
-	Paths       []string
+	// BridgeMAC is the normalized MAC of a bridged VM; empty for user NAT (and
+	// for records without a usable MAC). Only bridged guests are looked up in
+	// the host ARP table.
+	BridgeMAC string
+	proc      *Process
+	Paths     []string
 }
 
 // Controller is the interface app depends on.
@@ -488,6 +495,7 @@ func (m *Manager) refreshGuestIPs() {
 	type guestIPTarget struct {
 		id        string
 		endpoint  string
+		bridgeMAC string
 		qmp       *Client
 		firstSeen time.Time
 		startedAt time.Time
@@ -499,6 +507,7 @@ func (m *Manager) refreshGuestIPs() {
 			targets = append(targets, guestIPTarget{
 				id:        id,
 				endpoint:  rt.QGAEndpoint,
+				bridgeMAC: rt.BridgeMAC,
 				qmp:       m.qmps[id],
 				startedAt: rt.StartedAt,
 			})
@@ -549,7 +558,7 @@ func (m *Manager) refreshGuestIPs() {
 		wg.Add(1)
 		go func(i int, target guestIPTarget) {
 			defer wg.Done()
-			ips, state := m.queryGuestIPState(target.id, target.endpoint, target.qmp, target.firstSeen)
+			ips, state := m.queryGuestIPState(target.id, target.endpoint, target.qmp, target.firstSeen, target.bridgeMAC)
 			answers[i] = guestIPAnswer{ips: ips, state: state}
 		}(i, target)
 	}
@@ -577,11 +586,13 @@ func (m *Manager) refreshGuestIPs() {
 		// SSH banner probes are rate-limited to 10 s/60 s while refreshes run
 		// every 5 s. A round that is not allowed to probe reports probing or
 		// the QGA state; letting that overwrite an earlier user_net answer
-		// would make the UI alternate between "has IP" and "no IP". Keep the
-		// last user_net result until QGA answers or a new probe succeeds.
+		// would make the UI alternate between "has IP" and "no IP". The same
+		// applies to an ARP answer: the host ARP entry can vanish for a round
+		// (guest silent/expired) and must not flicker the IP away. Keep the
+		// last user_net/arp result until QGA or a fresh fallback answers.
 		if previous, ok := m.guestIPs[target.id]; ok &&
-			previous.state == IPStateUserNet &&
-			answer.state != IPStateOK && answer.state != IPStateUserNet {
+			(previous.state == IPStateUserNet || previous.state == IPStateARP) &&
+			answer.state != IPStateOK && answer.state != IPStateUserNet && answer.state != IPStateARP {
 			answer = previous
 		}
 		m.guestIPs[target.id] = answer
@@ -603,16 +614,25 @@ func (m *Manager) refreshGuestIPs() {
 	m.closeStaleGuestAgents(keep)
 }
 
-// queryGuestIPState asks QGA first and falls back to the user network when QGA
-// has no usable answer. A QGA answer with addresses is final: the fallback may
-// contribute an observation but must never replace what the guest reported.
+// queryGuestIPState asks QGA first and falls back to the user network (or the
+// host ARP table for bridged guests) when QGA has no usable answer. A QGA
+// answer with addresses is final: the fallback may contribute an observation
+// but must never replace what the guest reported.
+//
+// Bridged guests own a LAN address that user-mode networking never sees, so
+// when bridgeMAC is set the host ARP table is consulted and the user-net
+// fallback is skipped entirely (bridged guests have no slirp user network or
+// usable hostfwd, so probing QMP/SSH would only add latency to the 5 s
+// refresh). User-NAT VMs (bridgeMAC empty) never touch ARP. A missing ARP
+// entry falls through to the normal probing/QGA state logic so the next
+// refresh retries.
 //
 // After the fallback fails, a VM first seen less than userNetProbeWindow ago
 // is probing; older VMs fall back to the QGA state (after the window, an empty
 // ok list stays ok). A VM with neither QGA nor QMP has no probing surface at
 // all and is no_channel, unless a stored SSH forward exists (adopted VMs lose
 // their QMP socket but keep their host forwards).
-func (m *Manager) queryGuestIPState(id, endpoint string, qmp *Client, firstSeen time.Time) ([]string, string) {
+func (m *Manager) queryGuestIPState(id, endpoint string, qmp *Client, firstSeen time.Time, bridgeMAC string) ([]string, string) {
 	state := IPStateNoChannel
 	var ips []string
 	if endpoint != "" {
@@ -621,7 +641,11 @@ func (m *Manager) queryGuestIPState(id, endpoint string, qmp *Client, firstSeen 
 			return ips, state
 		}
 	}
-	if uips, ok := m.queryUserNet(id, qmp, firstSeen); ok {
+	if bridgeMAC != "" {
+		if ip := arpLookup(bridgeMAC); ip != "" {
+			return []string{ip}, IPStateARP
+		}
+	} else if uips, ok := m.queryUserNet(id, qmp, firstSeen); ok {
 		return uips, IPStateUserNet
 	}
 	if endpoint == "" && qmp == nil && len(m.sshForwardsForVM(id)) == 0 {
@@ -631,6 +655,25 @@ func (m *Manager) queryGuestIPState(id, endpoint string, qmp *Client, firstSeen 
 		return nil, IPStateProbing
 	}
 	return ips, state
+}
+
+// bridgeMAC returns the canonical MAC to query in the host ARP table for a
+// bridged VM, or "" for user-NAT records and records without a usable MAC.
+// Bridged guests own a LAN address; user-NAT guests are invisible to ARP.
+func bridgeMAC(vm *store.VM) string {
+	if vm == nil {
+		return ""
+	}
+	if vm.Network != nil && strings.EqualFold(strings.TrimSpace(vm.Network.Mode), "bridged") {
+		return normalizeMAC(vm.Network.MAC)
+	}
+	for i := range vm.ExtraNetworks {
+		n := &vm.ExtraNetworks[i]
+		if strings.EqualFold(strings.TrimSpace(n.Mode), "bridged") {
+			return normalizeMAC(n.MAC)
+		}
+	}
+	return ""
 }
 
 // queryQGAState sends one guest-network-get-interfaces request for a VM,
@@ -1176,6 +1219,7 @@ func (m *Manager) startLocked(ctx context.Context, vm *store.VM) error {
 		proc:        proc,
 		Paths:       paths,
 		QGAEndpoint: plan.QGAPath,
+		BridgeMAC:   bridgeMAC(vm),
 	}
 	m.mu.Unlock()
 	// A connection left over from an earlier run points at the old socket;
@@ -1452,6 +1496,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			Adopted:     true,
 			Paths:       paths,
 			QGAEndpoint: QGAEndpoint(m.cfg, vm),
+			BridgeMAC:   bridgeMAC(vm),
 		}
 		if st, err := os.Stat(pidPath); err == nil {
 			rt.StartedAt = st.ModTime()

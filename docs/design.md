@@ -12,7 +12,7 @@
 | 决策点 | 结论 |
 |---|---|
 | 进程模型 | manager 是**监督者**，不是 daemonizer。QEMU 用 `Setpgid` 独立进程组，manager 退出/被 LaunchAgent 重启**不杀 VM**；靠 `-pidfile` + QMP 重新接管。LaunchAgent 必须写 `AbandonProcessGroup=true`。 |
-| 端口分配 | **导入/新建时一次性分配并持久化**；启动/重启前按真实绑定地址探测。自动分配的端口被外部程序占用时，应用层在同段另选空闲端口并写回记录后启动；用户手动指定的端口固定不改，占用则 409。VNC `5910-5999`、SSH `2200-2299`、serial `4400-4499`；显式避让 `2222/5901/5902/4320-4329` 与 manager 自身端口。 |
+| 端口分配 | **导入/新建时一次性分配并持久化，之后固定不变**（VNC/SSH 只有手动修改才会变）；启动/重启前按真实绑定地址探测，被外部程序占用返回 409（带占用者）；串口端口被占用时自动在同段另选空闲端口并写回。VNC `5910-5999`、SSH `2200-2299`、serial `4400-4499`；显式避让 `2222/5901/5902/4320-4329` 与 manager 自身端口。 |
 | UTM 去重 | 以 **UTM UUID / bundle 绝对路径 / 磁盘绝对路径** 三键去重；同 UUID 或同盘直接拒绝并返回占用方，MAC 重复只警告。 |
 | TCG | `QEMU.Hypervisor=false` → `-accel tcg,thread=multi,tb-size=N`，CPU 显式模型优先（centos8.5 的 `cortex-a72`），否则默认 `cortex-a72`；绝不无条件 `-accel hvf -cpu host`。 |
 | `CPUCount=0` | 导入时归一为 **4 vCPU** 并写入警告；新建默认 2。 |
@@ -189,7 +189,7 @@ type Ports struct {
 type Config struct {
     Version string
 
-    Addr string // 只允许 IPv4 loopback，默认 127.0.0.1:8787
+    Addr string // 默认 127.0.0.1:8787；允许非回环（如 0.0.0.0:8787）并直接提供纯 HTTP（无需 TLS）
 
     StateDir  string
     VMsDir    string
@@ -260,7 +260,7 @@ func (c Config) ManagerPort() int            // Addr 的端口
 
 `Validate` 规则：
 
-- `Addr` 必须 `net.SplitHostPort` 成功且 host 是 IPv4 loopback（`127.0.0.1`）；`0.0.0.0`、`::`、局域网 IP 一律拒绝；manager 端口不得落入三个分配范围或 `ReservedPorts`。
+- `Addr` 必须 `net.SplitHostPort` 成功且端口 1-65535；默认 `127.0.0.1:8787`，允许非回环地址（如 `0.0.0.0:8787`、局域网 IP）直接提供纯 HTTP，无需 TLS 或证书；manager 端口不得落入三个分配范围或 `ReservedPorts`。`tls`/`--tls`/`QM_TLS` 等字段为已弃用兼容项，仍解析并校验语法但运行时忽略。
 - 三个端口范围不重叠、均在 1024-65535；`ReservedPorts` 不得落入任何范围（SSH 范围含 2222，实际分配时跳过）。
 - `StopGrace` 5-120 s；`StartupTimeout` 3-30 s；`LogTailMax <= 10000`。
 - `StateDir/VMsDir` 必须是绝对路径；`UTMRoot` 必须绝对路径。
@@ -393,6 +393,8 @@ type VM struct {
     Overrides Overrides `json:"overrides"`
 
     Notes []string `json:"notes,omitempty"`
+    // Group 是用户在侧栏使用的分组名（纯管理器侧元数据，空串=未分组）。
+    Group             string   `json:"group,omitempty"`
     StartBlocked      bool     `json:"start_blocked"`
     StartBlockReasons []string `json:"start_block_reasons,omitempty"`
 
@@ -411,6 +413,7 @@ type DB struct {
 - 导入 VM 的“生效字段”直接存 `VM`；`Overrides` 记录被用户改过的字段，用于“恢复 UTM 默认”（重新解析 UTM 配置，保留已分配端口，清空 Overrides）。
 - 新建 VM 的 `Source=new`、`UTMPath=""`、`Overrides` 为空。
 - `StartBlocked` 在导入/重置时计算并持久化，启动前再次检查，防止旧记录绕过。
+- `Group` 是用户经 PATCH `group` 维护的侧栏分组名（去首尾空白后 ≤40 字、不含 Unicode 控制字符）；空串=未分组，远程同步更新已有记录与“恢复 UTM 默认”时保留原值，不写入 `Overrides`。
 - `VarsSource=utm` 表示原地引用 `.utm/Data/efi_vars.fd`；`fresh` 表示 `VarsPath` 是 manager 生成/复制的 raw 64 MiB 文件。
 
 ### 4.2 Store 接口
@@ -447,6 +450,7 @@ func (s *Store) UsedPorts() map[int]string // port -> vm.ID
 - Memory 512-65536 MiB；CPUs 1-16；TCGSizeMB 64-4096；Accel `hvf|tcg`；Firmware `uefi|kernel`。
 - 磁盘路径绝对；Interface `virtio|nvme|usb`；Media `disk|cdrom`；Format `qcow2|raw`；BootIndex 连续从 0 开始（由 app/normalizer 保证）。
 - MAC：`^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$`。
+- `ExtraNetworks`（主网卡之外的额外网卡）：Mode `user|bridged`（空按 `user`），MAC 非空且规范化后与主网卡及其它额外网卡不重复，Hardware 为空或 `virtio-net-pci|virtio-net-device|e1000e`；主网卡 + 额外网卡中 `bridged` 最多一块（socket_vmnet 单 fd 限制），超出返回 `invalid_argument`（detail `field=extra_networks`）。
 - Display 640-3840 × 480-2160；VNC 端口 0 或范围 5910-5999。
 - ExtraArgs 必须是偶数长度且每对以 `-device` 开头（见 §6.7）。
 - `Update` 对克隆执行 `fn`，成功后整体替换；`fn` 返回错误时原对象不变。
@@ -777,7 +781,8 @@ Direct kernel：
 -netdev user,id=net0[,hostfwd=tcp:127.0.0.1:<host>-:<guest>][,hostfwd=...]
 ```
 
-- 首版只有一块网卡；`VM.Network==nil` 时不生成网卡（新建默认有）。
+- 主网卡为 `VM.Network`（`nil` 时不生成主网卡，新建默认有）；额外网卡存于 `VM.ExtraNetworks`（API 字段 `extra_networks`）。
+- 多网卡：网卡列表 = 主网卡（若有）+ 额外网卡，netdev id 依次 `net0`、`net1`…；每块校验 MAC 非空且不重复、Hardware 白名单。额外网卡 `user` 模式只生成 `-netdev user,id=netN`，不处理 hostfwd；`bridged` 最多一块（主网卡或额外网卡其一），仍用 `socket_vmnet_client` 前置的 `fd=3` 通道（client 只前置一次）。`bridgeMAC(vm)` 扫描全部网卡返回桥接网卡的规范化 MAC。
 - `HostFwd` 只允许 `tcp`（MVP）；host 固定 `127.0.0.1`；多个用逗号连接同一个 `-netdev`。
 - 导入时只保留 SSH（guest 22）一条；其它转发不生成。
 - 主机端口必须已分配且在 2200-2299（或用户显式设置后校验），否则 `invalid_port`。
@@ -1074,15 +1079,16 @@ func CheckDisks(ctx context.Context, lsof, ps string, paths []string) (map[strin
 - 协议：QGA 是行分隔 JSON，形似 QMP 但**无 greeting、无 `qmp_capabilities` 握手**，首条请求即命令，应答同 `{"return":...}`/`{"error":...}` 信封。客户端独立于 QMP Client（`GuestAgent`），同一 VM 复用一条长连接；查询超时保留连接，只有传输断链才重拨（见 `task/2026-12-13-QGA长连接修复.md`）。
 - 超时：拨号 ≤1 s、单请求 ≤2 s（完整往返 ≤3 s，小于 5 s 刷新周期，坏 socket 拖不垮循环）。
 - 查询：`guest-network-get-interfaces` → 过滤回环（127/8、::1）与 IPv6 链路本地（fe80::/10）；保留 IPv4 169.254/16（无 DHCP 客户机的真实接口地址）；去重后 IPv4 排前。
-- 七态（`Manager.GuestIPs` 返回的 state，进 API 的 `network.ip_state`）：
+- 八态（`Manager.GuestIPs` 返回的 state，进 API 的 `network.ip_state`）：
   - `ok`：agent 应答（列表可能为空 = 客户机只有回环地址）。
   - `unavailable`：请求已送达 chardev 但超时无应答（`ErrAgentUnavailable`）——`server=on,wait=off` 下宿主 socket 永远可连，“连得上但没人应”正是客户机没装 agent 的特征。
   - `no_channel`：running 但没有 QGA chardev（旧版本启动/外部启动）。
   - `channel_down`：有 QGA 端点但拨号失败（socket 缺失/拒绝）。
   - `user_net`：QGA 没给出有效地址，改由 QEMU 用户网络观测到的地址。来源有两类：`info usernet` 非 HOST_FORWARD 行里客户机发包的源地址（10.0.2.0/24，排除 .0/.2/.3/.255，且目的地不在该网段），或 guest 22 端口 hostfwd 返回 `SSH-` banner 后验证的默认 NAT 地址 10.0.2.15。该地址不是客户机自报，可能滞后；装了 agent 后以 `ok` 为准。
+  - `arp`：网络模式为 `bridged` 且 QGA 没给出有效地址时，由宿主机 ARP 表按 VM 的 MAC 精确解析出的客户机局域网地址（macOS `/usr/sbin/arp -an`，1 秒超时；MAC 统一大写并补零到 6 组比较，忽略 incomplete/全零/全 F/组播）。只用于桥接 VM，user NAT 绝不走 ARP；桥接 VM 不查 slirp 用户网络/hostfwd（ARP 未命中后直接进入 probing/QGA 状态判断）；ARP 表未命中时宿主机会发一次广播 ping 让局域网设备进入 ARP 缓存（≥10 秒节流，2 秒超时，失败静默忽略）再按 MAC 匹配；ARP 表暂时查不到时保留上一轮 `arp` 结果，不闪烁。
   - `probing`：running 后 90 秒内 QGA 和兜底都没有结论；界面显示“正在探测”，不要提前断言没装 agent。
   - `unknown`：停止态/外部虚拟机/查询失败且无兜底结论；视图层对 unknown 不下发 `guest_ips`/`ip_state` 两字段（见 §9.3）。
-- 缓存：manager 独立 goroutine 每 5 s 查所有 running VM；`GuestIPs` 先读缓存，再按通道给 `no_channel`/`unknown`；VM 停止或重启即清空缓存与探测状态。SSH banner 探测限速（前 5 分钟每 10 s，之后每 60 s），中途轮次保留上一轮 `user_net`，避免界面闪烁。
+- 缓存：manager 独立 goroutine 每 5 s 查所有 running VM；`GuestIPs` 先读缓存，再按通道给 `no_channel`/`unknown`；VM 停止或重启即清空缓存与探测状态。SSH banner 探测限速（前 5 分钟每 10 s，之后每 60 s），中途轮次保留上一轮 `user_net` 或 `arp` 结果（直到 QGA 或新的兜底成功），避免界面闪烁。
 - 安全边界：SSH 探测只读一行 banner，不发送认证数据，读完立即关闭；不安装/注入任何客户机程序，不改 QEMU 参数。
 
 ---
@@ -1152,7 +1158,7 @@ func PortHolder(port int) string
 ```
 
 - owner：store 中占用该端口的 VM ID；外部进程用 `PortHolder`（lsof）查 holder。
-- 自动模式遇到外部占用会重选并写回，响应里通过 `port_changes` 告知原端口/新端口/占用者；手动模式（pinned）保留 409，文案提示去连接地址或设置改端口。
+- VNC/SSH 端口固定不变：外部占用返回 409（`pinned=true`），文案提示去连接地址或设置手动改端口；只有串口端口仍会在外部占用时重选并写回，响应里通过 `port_changes` 告知原端口/新端口/占用者。
 - UI toast 显示“端口 5910 被 PID 12345（…）占用，已自动改用 5912”或手动模式的改端口提示。
 
 ---
@@ -1220,6 +1226,9 @@ func PortHolder(port int) string
 | POST | `/api/vms` | 新建 | 是 |
 | GET | `/api/vms/{id}` | 单 VM | 否 |
 | PATCH | `/api/vms/{id}` | 修改设置/解除启动禁用（仅停止） | 是 |
+| POST | `/api/vms/{id}/disks` | 新增一块硬盘（`{size_gb,interface}`，1..2048 GiB，默认 virtio，仅停止的本地 VM） | 是 |
+| POST | `/api/vms/{id}/networks` | 新增一块额外网卡（`{mode}` = user\|bridged，自动生成唯一 MAC，至多一块桥接） | 是 |
+| DELETE | `/api/vms/{id}/networks/{index}` | 删除一块额外网卡（index 为 `extra_networks` 下标） | 是 |
 | DELETE | `/api/vms/{id}?delete_disks=0\|1` | 删除记录/按来源删磁盘（仅本机 + `X-QM-Local-Token`） | 是 |
 | POST | `/api/vms/{id}/start` | 启动 | 是 |
 | POST | `/api/vms/{id}/stop` | 优雅停止 | 是 |
@@ -1229,6 +1238,8 @@ func PortHolder(port int) string
 | GET | `/api/vms/{id}/logs?tail=200` | tail qemu.log | 否 |
 | POST | `/api/import/scan` | 扫描 .utm | 是 |
 | POST | `/api/import` | 导入 | 是 |
+| GET | `/api/remotes/setup-info` | 远程准备信息：本机公钥候选、脚本清单与下载 URL、Windows 准备步骤 | 否 |
+| GET | `/api/remotes/scripts/{name}` | 下载白名单脚本原文（`qm_vm_probe.ps1` / `qm_vm_op.ps1`，attachment） | 否 |
 | GET | `/api/isos` | 扫描 ISO 目录 | 否 |
 
 ### 9.3 `GET /api/vms`
@@ -1290,6 +1301,7 @@ func PortHolder(port int) string
       "balloon": false,
       "extra_args": [],
       "notes": ["网络模式 Shared 已映射为 user NAT", "含 UTM 挂起快照，首版不加载"],
+      "group": "工作",
       "warnings": [],
       "utm_path": "/Volumes/data/utm/2403-5902.utm",
       "utm_uuid": "D8FF9A09-2247-4EB9-B548-00380CDBB88E",
@@ -1316,8 +1328,8 @@ func PortHolder(port int) string
   - `cpu_pct` 是宿主机 QEMU 进程的累计 CPU 时间差分，100 = 占满一个核，多核可超过 100；刚启动、采样不足两次或进程时间读不到时省略。
   - `disk_read_bps` / `disk_write_bps` 来自 QMP `query-blockstats` 的累计字节差分，只统计 `drive<数字>` 顶层设备（CD、pflash 与 parent 节点不计）；无 QMP 通道或查询失败时省略。
   - `sampled_at` 是这些值最近一次成功采样的时间；超过 10 秒没有新样本即视为过期、不再返回。
-- `network.guest_ips` / `network.ip_state` 是客户机 IP 状态（协议与缓存见 §7.8）：`ip_state=ok` 为 QGA 上报；`user_net` 为 QEMU 用户网络侧观测（不是客户机自报）；`probing` 为启动后 90 秒内尚无结论；`unavailable` / `no_channel` / `channel_down` 为代理或通道状态。`guest_ips` 仅在过滤后有可用地址时出现（IPv4 在前；客户机只报回环地址时省略）；`unknown`（停止态/外部虚拟机/查询失败且无兜底结论）两字段都不下发，前端不显示客户机 IP 行。
-- `warnings` 是动态的（UTM config 变化、磁盘缺失、端口被占等）；`notes` 是持久化备注：导入时的迁移说明加用户经 PATCH `notes` 字段维护的内容（契约见 §9.5），PATCH 后 GET 即回显。
+- `network.guest_ips` / `network.ip_state` 是客户机 IP 状态（协议与缓存见 §7.8）：`ip_state=ok` 为 QGA 上报；`user_net` 为 QEMU 用户网络侧观测（不是客户机自报）；`arp` 为桥接客户机 IP 由宿主机 ARP 表按 MAC 解析；`probing` 为启动后 90 秒内尚无结论；`unavailable` / `no_channel` / `channel_down` 为代理或通道状态。`guest_ips` 仅在过滤后有可用地址时出现（IPv4 在前；客户机只报回环地址时省略）；`unknown`（停止态/外部虚拟机/查询失败且无兜底结论）两字段都不下发，前端不显示客户机 IP 行。
+- `warnings` 是动态的（UTM config 变化、磁盘缺失、端口被占等）；`notes` 是持久化备注：导入时的迁移说明加用户经 PATCH `notes` 字段维护的内容（契约见 §9.5），PATCH 后 GET 即回显。`group` 是用户经 PATCH `group` 维护的侧栏分组名（空串省略，表示未分组）。
 - `display.vnc_port_auto` / `network.ssh_port_auto` 表示端口是否处于自动分配模式；false 表示用户手动钉死，启动时不会被自动改。
 - `port_changes` 只在 `POST /start`、`POST /restart` 的响应里出现（`omitempty`）：`[{"kind":"vnc","old":5910,"new":5912,"holder":"PID 27045（qemu-system-aarch64）"}]`，表示本次启动前自动重选过端口。
 - `disks[].virtual_size_bytes` 缺失/未探测时为 0。
@@ -1373,6 +1385,7 @@ func PortHolder(port int) string
   "cd_iso": "/Volumes/data/isos/foo.iso",
   "extra_args": ["-device", "virtio-serial"],
   "notes": ["安装完成，已装驱动"],
+  "group": "工作",
   "clear_start_block": false,
   "reset_utm_defaults": false
 }
@@ -1380,7 +1393,7 @@ func PortHolder(port int) string
 
 语义：
 
-- 常规设置仅 `state=stopped|error`（blocked 但停止也算）可改；运行/启动/停止中 → 409 `vm_running`。例外：只包含 `vnc_port` / `ssh_host_port` / `notes` 的 PATCH 允许在运行中执行（连接地址卡的行内编辑与备注编辑）：都只改记录、不动运行中的 QEMU（端口下一次启动生效；notes 是纯元数据、即时生效）。
+- 常规设置仅 `state=stopped|error`（blocked 但停止也算）可改；运行/启动/停止中 → 409 `vm_running`。例外：只包含 `vnc_port` / `ssh_host_port` / `notes` / `group` 的 PATCH 允许在运行中执行（连接地址卡的行内编辑、备注与分组编辑）：都只改记录、不动运行中的 QEMU（端口下一次启动生效；notes/group 是纯元数据、即时生效）。
 - `reset_utm_defaults=true`：不能与其它字段同时出现；仅 `source=utm`；重新 `ParseBundle+Normalize`，保留当前 ID/端口/`VarsPath`（若 fresh），清空 Overrides，重新计算 blocked/warnings；UTM 文件不存在 → 409 `utm_missing`。
 - `clear_start_block=true`：清除 `start_blocked` 与 `start_block_reasons`（`UpdatedAt` 随保存自动刷新）；单向解除，可单独调用也可与其它字段同请求。导入归一器是唯一把 blocked 写 true 的一方。
 - `start_block` 字段只拒不放：请求给出 `start_block=true` → 400 `invalid_argument`（`field=start_block`），不支持 API 手动加禁。
@@ -1393,6 +1406,7 @@ func PortHolder(port int) string
   - 文件必须存在且是普通文件。
 - `extra_args`：整表替换，按 §6.7 校验。
 - `notes`：整表替换（用户备注与导入迁移说明共用一份）；每条 trim、去空行，最多 20 条、单条 ≤200 字、合计 ≤2000 字，超限 400 `invalid_argument`（field=notes）；空数组=清空；运行中也可改（备注不进 QEMU 命令行，属管理器侧元数据，对齐 PVE）；不写 `Overrides`，只更新 `VM.Notes`，PATCH 后 GET/列表即时回显。
+- `group`：去首尾空白后按 rune 计 ≤40 字、不含 Unicode 控制字符（`unicode.IsControl`，覆盖 ASCII C0/DEL 与 C1），非法返回 400 `invalid_argument`（field=group）；空串=移出分组；运行中也可改（纯管理器侧元数据，不进 QEMU 命令行）；远程 VM 同样允许修改，远程同步更新已有记录时保留原分组；不写 `Overrides`，PATCH 后 GET/列表即时回显。
 - 修改只写 `VM` + `Overrides`，**不写 UTM config**；下一次启动生效。
 - 返回 200 + `VMView`。
 
@@ -1822,6 +1836,7 @@ qemu-manager version
 ```
 
 - `serve` 前台运行；`--data` 是 `--state-dir` 的别名。
+- 默认纯 HTTP；旧 `--tls`/`--tls-cert`/`--tls-key`/`--tls-host`、`QM_TLS` 与 config.json 的 `tls` 字段仍可解析但已弃用，运行时忽略，服务始终按 HTTP 提供（旧配置/旧 plist 可照常启动）。
 - `dry-run` 加载 store、`qemu.BuildPlan`，输出：
   - 默认人类可读：每行一个 argv；
   - `--json`：
@@ -1846,8 +1861,8 @@ qemu-manager version
 3. `cfg.EnsureToken()`（32 字节 hex，0600；等价于 API 层的 token 加载）；`api.EnsureLocalToken(cfg.StateDir)`（本机管理口令，`state/local-token` 0600；失败则启动退出，绝不降级为不需要口令）。
 4. `qemu.NewManager`；`mgr.Reconcile`（接管已有 QEMU）。
 5. `app.New`。
-6. `api.New`；`net.Listen("tcp4", cfg.Addr)`；失败退出。
-7. 打印监听地址、状态目录、接管数量；`http.Server`（ReadHeaderTimeout 5 s、IdleTimeout 120 s、WriteTimeout 180 s）。
+6. `api.New`（TLS 固定 false）；`net.Listen("tcp", cfg.ListenAddr)`；失败退出。
+7. 打印监听地址（scheme 固定 `http`）、状态目录、接管数量；纯 HTTP `http.Server`（ReadHeaderTimeout 5 s、IdleTimeout 120 s、WriteTimeout 不设以支持长连接 WebSocket）。不再生成自签证书，也不启用 TLS/308 跳转/同端口嗅探；旧配置 `tls: true` 或 `--tls` 仅打警告并忽略。
 8. `signal.Notify(SIGINT,SIGTERM)`；收到后 `Shutdown(10s)`、`mgr.Shutdown()`（只关 QMP，不杀 VM）、退出 0。
 
 ### 11.3 LaunchAgent
@@ -1919,7 +1934,7 @@ $BIN uninstall-service
 安装前检查：
 
 - 二进制必须在 `/Users/example/apps/tools/qemu-manager/bin/` 或 `--bin` 指定；**拒绝** `/Volumes/...` 下的路径（TCC/EX_CONFIG 风险）。
-- `--addr` 必须是 loopback。
+- `--addr`/`--listen` 默认外部模式为 `0.0.0.0:8787`（纯 HTTP，无需 TLS）；也允许回环地址；plist 不再渲染 `--tls`。
 - 若 8787 已有前台 `serve`，安装后 LaunchAgent 会因端口占用崩溃循环；`install-service` 提示先停止前台实例。
 
 `scripts/build.sh`：
@@ -1943,7 +1958,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${QM_VERSION:-d
 
 威胁模型：本机同用户进程、恶意网页（CSRF/DNS rebinding）、误操作。**不防**同用户 root/恶意本地进程（同用户可读 state/token）。
 
-1. **只绑 127.0.0.1**：`net.Listen("tcp4")`；`Config.Validate` 拒绝非 loopback；LaunchAgent 固定 loopback。
+1. **监听与访问控制**：默认只绑 `127.0.0.1:8787`；局域网外部模式用 `--listen 0.0.0.0:8787` 直接提供纯 HTTP，无需证书或自签（HTTPS 已移除），配置层允许非回环监听。访问控制仍依赖登录密码 + cookie 会话 + 写 token（回环访问免登录）。`--tls`/`QM_TLS`/config `tls` 为已弃用兼容项，运行时忽略。
 2. **写 token**：首次 `crypto/rand` 32 字节 hex，存 `state/token` 0600；写方法用 `crypto/subtle.ConstantTimeCompare`；token 只注入 `GET /` 的 meta，不写日志。
 3. **本机管理口令**：`crypto/rand` 32 字节 hex，存 `state/local-token` 0600，首次 serve 生成；`DELETE` 同时要求本机来源与 `X-QM-Local-Token` 常量时间匹配，任一不满足 403 `delete_forbidden`（非本机请求不透露口令是否正确）。口令只经本机 CLI `qemu-manager local-token` 读取，不出现在任何 HTTP 响应、页面、URL 或日志中。理由是地址判定可被本机 TCP 转发满足（已实测），不能单独作为删除依据。
 4. **Origin/Host**：

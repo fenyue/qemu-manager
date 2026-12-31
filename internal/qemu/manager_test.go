@@ -166,7 +166,7 @@ func TestQueryGuestIPStateChannelDown(t *testing.T) {
 	// Older than the probing window: a VM first seen just now would report
 	// probing instead of the channel state this test pins.
 	firstSeen := time.Now().Add(-2 * userNetProbeWindow)
-	ips, state := m.queryGuestIPState("D8FF9A09-2247-4EB9-B548-00380CDBB88E", endpoint, nil, firstSeen)
+	ips, state := m.queryGuestIPState("D8FF9A09-2247-4EB9-B548-00380CDBB88E", endpoint, nil, firstSeen, "")
 	if ips != nil || state != IPStateChannelDown {
 		t.Fatalf("ips = %v state = %q, want nil %q", ips, state, IPStateChannelDown)
 	}
@@ -865,5 +865,168 @@ func TestManagerStopClearsGuestIPProbeState(t *testing.T) {
 	m.userNetMu.Unlock()
 	if hasIPs || hasFirstSeen || hasLastProbe {
 		t.Fatalf("stop left state: guestIPs=%v firstSeen=%v lastProbe=%v", hasIPs, hasFirstSeen, hasLastProbe)
+	}
+}
+
+// TestGuestIPBridgedARP pins the bridged ARP fallback: when QGA has no usable
+// address, a bridged VM is located through the host ARP table by MAC, while a
+// user-NAT VM never consults ARP even when an injected lookup would answer.
+func TestGuestIPBridgedARP(t *testing.T) {
+	origLookup := arpLookup
+	t.Cleanup(func() { arpLookup = origLookup })
+
+	var queried []string
+	arpLookup = func(mac string) string {
+		queried = append(queried, mac)
+		if mac == "52:54:00:AA:BB:CC" {
+			return "192.168.1.77"
+		}
+		return ""
+	}
+
+	if got := bridgeMAC(&store.VM{Network: &store.Network{Mode: "bridged", MAC: "0:c:29:4e:4e:f0"}}); got != "00:0C:29:4E:4E:F0" {
+		t.Fatalf("bridgeMAC bridged = %q, want normalized 00:0C:29:4E:4E:F0", got)
+	}
+	if got := bridgeMAC(&store.VM{Network: &store.Network{Mode: "user", MAC: "52:54:00:AA:BB:CC"}}); got != "" {
+		t.Fatalf("bridgeMAC user = %q, want empty", got)
+	}
+
+	cfg := config.Config{StateDir: t.TempDir()}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+
+	const bridgedID = "12121212-1212-4212-8212-121212121212"
+	m.mu.Lock()
+	m.runtimes[bridgedID] = &Runtime{State: StateRunning, BridgeMAC: "52:54:00:AA:BB:CC"}
+	m.mu.Unlock()
+	m.refreshGuestIPs()
+	ips, state := m.GuestIPs(bridgedID)
+	if state != IPStateARP || len(ips) != 1 || ips[0] != "192.168.1.77" {
+		t.Fatalf("bridged GuestIPs = %v, %q; want [192.168.1.77] %q", ips, state, IPStateARP)
+	}
+
+	// User NAT (no BridgeMAC) must not consult ARP.
+	queried = nil
+	m.mu.Lock()
+	delete(m.runtimes, bridgedID)
+	m.mu.Unlock()
+	const natID = "34343434-3434-4434-8434-343434343434"
+	m.mu.Lock()
+	m.runtimes[natID] = &Runtime{State: StateRunning}
+	m.mu.Unlock()
+	m.refreshGuestIPs()
+	if len(queried) != 0 {
+		t.Fatalf("user-NAT refresh queried ARP: %v", queried)
+	}
+	if ips, state := m.GuestIPs(natID); state == IPStateARP || len(ips) != 0 {
+		t.Fatalf("user-NAT GuestIPs = %v, %q; want non-arp empty", ips, state)
+	}
+
+	// QGA wins over ARP: when the agent reports an address, the ARP table is
+	// never consulted.
+	queried = nil
+	endpoint := fakeQGA(t, func(conn net.Conn, line string) {
+		_, _ = conn.Write([]byte(qgaSampleResponse))
+	})
+	const qgaID = "56565656-5656-4656-8656-565656565656"
+	m.mu.Lock()
+	delete(m.runtimes, natID)
+	m.runtimes[qgaID] = &Runtime{
+		State:       StateRunning,
+		QGAEndpoint: endpoint,
+		BridgeMAC:   "52:54:00:AA:BB:CC",
+	}
+	m.mu.Unlock()
+	m.refreshGuestIPs()
+	ips, state = m.GuestIPs(qgaID)
+	if state != IPStateOK || len(ips) == 0 || ips[0] != "10.0.2.15" {
+		t.Fatalf("QGA bridged GuestIPs = %v, %q; want ok with 10.0.2.15 first", ips, state)
+	}
+	if len(queried) != 0 {
+		t.Fatalf("QGA answer must win over ARP, arpLookup called: %v", queried)
+	}
+}
+
+// TestGuestIPBridgedARPSkipsUserNet pins the latency contract: a bridged VM
+// whose ARP lookup misses must not fall back to queryUserNet (slirp usernet +
+// SSH banner probing), even when a QMP usernet table would answer.
+func TestGuestIPBridgedARPSkipsUserNet(t *testing.T) {
+	origLookup := arpLookup
+	t.Cleanup(func() { arpLookup = origLookup })
+	arpLookup = func(string) string { return "" }
+
+	client := startUserNetStub(t, `Hub 0 (net0):
+  TCP[ESTABLISHED]        1  10.0.2.15  52000  93.184.216.34  80  0  0`)
+	cfg := config.Config{StateDir: t.TempDir()}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+	const id = "9A9A9A9A-1212-4212-8212-9A9A9A9A9A9A"
+	m.mu.Lock()
+	m.runtimes[id] = &Runtime{State: StateRunning, BridgeMAC: "52:54:00:AA:BB:CC"}
+	m.qmps[id] = client
+	m.mu.Unlock()
+
+	m.refreshGuestIPs()
+	if ips, state := m.GuestIPs(id); state == IPStateUserNet || len(ips) != 0 {
+		t.Fatalf("bridged ARP miss fell back to userNet: %v, %q", ips, state)
+	}
+}
+
+// TestGuestIPBridgedARPSticky pins the no-flicker contract: an ARP answer
+// survives a refresh round whose ARP lookup comes back empty instead of
+// dropping to probing/unavailable/no_channel.
+func TestGuestIPBridgedARPSticky(t *testing.T) {
+	origLookup := arpLookup
+	t.Cleanup(func() { arpLookup = origLookup })
+
+	var answer string
+	arpLookup = func(mac string) string {
+		if mac == "52:54:00:AA:BB:CC" {
+			return answer
+		}
+		return ""
+	}
+	answer = "192.168.1.77"
+
+	cfg := config.Config{StateDir: t.TempDir()}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+	const id = "78787878-7878-4878-8878-787878787878"
+	m.mu.Lock()
+	m.runtimes[id] = &Runtime{State: StateRunning, BridgeMAC: "52:54:00:AA:BB:CC"}
+	m.mu.Unlock()
+
+	m.refreshGuestIPs()
+	if ips, state := m.GuestIPs(id); state != IPStateARP || len(ips) != 1 || ips[0] != "192.168.1.77" {
+		t.Fatalf("round 1: GuestIPs = %v, %q; want [192.168.1.77] %q", ips, state, IPStateARP)
+	}
+
+	// Round 2: the ARP entry is temporarily missing; the previous ARP answer
+	// must stay cached.
+	answer = ""
+	m.refreshGuestIPs()
+	if ips, state := m.GuestIPs(id); state != IPStateARP || len(ips) != 1 || ips[0] != "192.168.1.77" {
+		t.Fatalf("round 2: GuestIPs = %v, %q; want previous [192.168.1.77] %q", ips, state, IPStateARP)
+	}
+}
+
+// TestBridgeMACExtraNetwork pins that the ARP lookup MAC follows the bridged
+// NIC even when it lives in ExtraNetworks rather than the primary slot.
+func TestBridgeMACExtraNetwork(t *testing.T) {
+	vm := &store.VM{
+		Network: &store.Network{Mode: "user", MAC: "52:54:00:AA:BB:CC"},
+		ExtraNetworks: []store.Network{
+			{Mode: "user", MAC: "52:54:00:11:22:33"},
+			{Mode: "bridged", MAC: "52:54:00:44:55:66"},
+		},
+	}
+	if got := bridgeMAC(vm); got != "52:54:00:44:55:66" {
+		t.Fatalf("bridgeMAC = %q, want extra bridged MAC", got)
+	}
+	if got := bridgeMAC(&store.VM{Network: &store.Network{Mode: "bridged", MAC: "52:54:00:aa:bb:cc"}}); got != "52:54:00:AA:BB:CC" {
+		t.Fatalf("bridgeMAC primary = %q", got)
+	}
+	if got := bridgeMAC(&store.VM{Network: &store.Network{Mode: "user", MAC: "52:54:00:AA:BB:CC"}}); got != "" {
+		t.Fatalf("bridgeMAC user-only = %q, want empty", got)
 	}
 }

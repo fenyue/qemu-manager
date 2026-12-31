@@ -96,8 +96,9 @@ func printUsage(w io.Writer) {
 
 常用 flags（flags > 环境变量 > config.json > 默认值）:
   --config <config.json>                     # 默认找 exe 同目录 / 状态目录
-  --listen 127.0.0.1:8787                    # 外部访问用 0.0.0.0:8787 --tls
+  --listen 127.0.0.1:8787                    # 默认纯 HTTP；外部访问用 0.0.0.0:8787
   --tls --tls-cert <path> --tls-key <path> --tls-host <name>
+                                             # 已弃用：保留解析以兼容旧配置/plist，运行时忽略（始终纯 HTTP）
   --data <state-dir>                         # 别名 --state-dir
   --vms-dir <dir> --utm-root <dir> --iso-dir <dir> --drivers-dir <dir>
   --qemu-bin <path> --qemu-img <path> --vncviewer <path>

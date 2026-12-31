@@ -474,7 +474,7 @@ func TestStartPropagatesControllerError(t *testing.T) {
 	mustCode(t, err, "vm_blocked")
 }
 
-func TestStartReassignsBusyAutomaticPort(t *testing.T) {
+func TestStartBusyFixedPortFails409(t *testing.T) {
 	svc, mgr, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, func(vm *store.VM) {
 		vm.Display.VNCPort = 5910
@@ -492,28 +492,17 @@ func TestStartReassignsBusyAutomaticPort(t *testing.T) {
 		return ""
 	}
 
-	view, err := svc.Start(context.Background(), testVMID)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
+	_, err := svc.Start(context.Background(), testVMID)
+	mustCode(t, err, "port_in_use")
+	if mgr.lastStartVM != nil {
+		t.Fatalf("manager started despite busy fixed port: %+v", mgr.lastStartVM)
 	}
-	if view.State != "running" {
-		t.Fatalf("state = %s", view.State)
-	}
-	if len(view.PortChanges) != 1 || view.PortChanges[0].Old != 5910 || view.PortChanges[0].New != 5911 {
-		t.Fatalf("port_changes = %+v", view.PortChanges)
-	}
-	if view.Display.VNCPort != 5911 {
-		t.Fatalf("view vnc = %d", view.Display.VNCPort)
-	}
-	if got := mustGet(t, st, testVMID).Display.VNCPort; got != 5911 {
-		t.Fatalf("stored vnc = %d", got)
-	}
-	if mgr.lastStartVM == nil || mgr.lastStartVM.Display.VNCPort != 5911 {
-		t.Fatalf("manager started with %+v", mgr.lastStartVM)
+	if got := mustGet(t, st, testVMID).Display.VNCPort; got != 5910 {
+		t.Fatalf("fixed vnc port changed to %d", got)
 	}
 }
 
-func TestRestartReassignsOnlyAfterStop(t *testing.T) {
+func TestRestartProbesFixedPortsAfterStop(t *testing.T) {
 	svc, mgr, st, cfg := newTestService(t)
 	seedVM(t, st, cfg, func(vm *store.VM) {
 		vm.Display.VNCPort = 5910
@@ -529,15 +518,13 @@ func TestRestartReassignsOnlyAfterStop(t *testing.T) {
 		return nil
 	}
 
-	view, err := svc.Restart(context.Background(), testVMID, 30*time.Second)
-	if err != nil {
-		t.Fatalf("Restart: %v", err)
-	}
+	_, err := svc.Restart(context.Background(), testVMID, 30*time.Second)
+	mustCode(t, err, "port_in_use")
 	if !sawStopped {
 		t.Fatal("ports were probed before the VM stopped")
 	}
-	if len(view.PortChanges) != 1 || view.PortChanges[0].New != 5911 {
-		t.Fatalf("port_changes = %+v", view.PortChanges)
+	if got := mustGet(t, st, testVMID).Display.VNCPort; got != 5910 {
+		t.Fatalf("fixed vnc port changed to %d", got)
 	}
 }
 
@@ -1118,5 +1105,140 @@ func TestUTMConfigDriftWarning(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("drift warning missing: %v", views[0].Warnings)
+	}
+}
+
+func TestNetworkViewARPState(t *testing.T) {
+	n := &store.Network{Mode: "bridged", Hardware: "virtio-net-pci", MAC: "52:54:00:AA:BB:CC", Bridge: "en0"}
+	view := networkView(n, "", []string{"192.168.1.90"}, qemu.IPStateARP, true)
+	if view == nil || view.IPState != qemu.IPStateARP || len(view.GuestIPs) != 1 || view.GuestIPs[0] != "192.168.1.90" {
+		t.Fatalf("bridged arp view = %+v", view)
+	}
+	if view.SSHHost != "192.168.1.90" {
+		t.Fatalf("bridged ssh_host = %q, want guest IP", view.SSHHost)
+	}
+	// Unknown states are still dropped so the API never exposes a non-running state.
+	unknown := networkView(n, "", []string{"192.168.1.90"}, "unknown", true)
+	if unknown.IPState != "" || len(unknown.GuestIPs) != 0 {
+		t.Fatalf("unknown state leaked: %+v", unknown)
+	}
+}
+
+// TestDeleteUTMWithAddedDisk pins that disks added through AddDisk (living in
+// VMsDir/<id>/data-N.qcow2) no longer block deleting a UTM VM with delete_disks,
+// while a path in another VM's manager directory still fails closed.
+func TestDeleteUTMWithAddedDisk(t *testing.T) {
+	svc, _, st, cfg := newTestService(t)
+	ctx := context.Background()
+	root := t.TempDir()
+
+	bundle := filepath.Join(root, "app.utm")
+	if err := os.MkdirAll(filepath.Join(bundle, "Data"), 0o700); err != nil {
+		t.Fatalf("mkdir bundle: %v", err)
+	}
+	inside := filepath.Join(bundle, "Data", "disk.qcow2")
+	if err := os.WriteFile(inside, []byte("qcow2"), 0o600); err != nil {
+		t.Fatalf("write inside disk: %v", err)
+	}
+	extraDir := cfg.VMDir(testVMID)
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatalf("mkdir extra dir: %v", err)
+	}
+	added := filepath.Join(extraDir, "data-1.qcow2")
+	if err := os.WriteFile(added, []byte("qcow2"), 0o600); err != nil {
+		t.Fatalf("write added disk: %v", err)
+	}
+	seedVM(t, st, cfg, func(vm *store.VM) {
+		vm.Source = store.SourceUTM
+		vm.UTMPath = bundle
+		vm.Disks = []store.Disk{testDisk(inside, 0), testDisk(added, 1)}
+	})
+	if err := svc.Delete(ctx, testVMID, true); err != nil {
+		t.Fatalf("Delete UTM with added disk: %v", err)
+	}
+	if _, err := os.Stat(bundle); !os.IsNotExist(err) {
+		t.Fatalf("bundle should be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(extraDir); !os.IsNotExist(err) {
+		t.Fatalf("added disk dir should be removed, stat err=%v", err)
+	}
+	if _, ok := st.Get(testVMID); ok {
+		t.Fatal("record still present after delete")
+	}
+
+	// A disk path inside another VM's manager directory is still rejected.
+	siblingDir := cfg.VMDir(testVM2ID)
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatalf("mkdir sibling dir: %v", err)
+	}
+	siblingDisk := filepath.Join(siblingDir, "data-1.qcow2")
+	if err := os.WriteFile(siblingDisk, []byte("qcow2"), 0o600); err != nil {
+		t.Fatalf("write sibling disk: %v", err)
+	}
+	bundle2 := filepath.Join(root, "app2.utm")
+	if err := os.MkdirAll(filepath.Join(bundle2, "Data"), 0o700); err != nil {
+		t.Fatalf("mkdir bundle2: %v", err)
+	}
+	inside2 := filepath.Join(bundle2, "Data", "disk.qcow2")
+	if err := os.WriteFile(inside2, []byte("qcow2"), 0o600); err != nil {
+		t.Fatalf("write inside2 disk: %v", err)
+	}
+	seedVM(t, st, cfg, func(vm *store.VM) {
+		vm.Source = store.SourceUTM
+		vm.UTMPath = bundle2
+		vm.Disks = []store.Disk{testDisk(inside2, 0), testDisk(siblingDisk, 1)}
+	})
+	mustCode(t, svc.Delete(ctx, testVMID, true), "disk_path_guard")
+	if _, err := os.Stat(bundle2); err != nil {
+		t.Fatalf("guard rejection must keep bundle2: %v", err)
+	}
+	if _, err := os.Stat(siblingDisk); err != nil {
+		t.Fatalf("guard rejection must keep sibling disk: %v", err)
+	}
+	if _, ok := st.Get(testVMID); !ok {
+		t.Fatal("guard rejection must keep the record")
+	}
+	if err := svc.Delete(ctx, testVMID, false); err != nil {
+		t.Fatalf("cleanup record: %v", err)
+	}
+}
+
+// TestDeletePortableWithAddedDisk pins that portable delete also removes the
+// VMsDir/<id> directory holding added disks while leaving the portable dir.
+func TestDeletePortableWithAddedDisk(t *testing.T) {
+	svc, _, st, cfg := newTestService(t)
+	ctx := context.Background()
+	pdir := t.TempDir()
+	fileA := filepath.Join(pdir, "a.qcow2")
+	if err := os.WriteFile(fileA, []byte("qcow2"), 0o600); err != nil {
+		t.Fatalf("write a: %v", err)
+	}
+	extraDir := cfg.VMDir(testVMID)
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatalf("mkdir extra dir: %v", err)
+	}
+	added := filepath.Join(extraDir, "data-1.qcow2")
+	if err := os.WriteFile(added, []byte("qcow2"), 0o600); err != nil {
+		t.Fatalf("write added disk: %v", err)
+	}
+	seedVM(t, st, cfg, func(vm *store.VM) {
+		vm.Source = store.SourcePortable
+		vm.PortablePath = pdir
+		vm.Disks = []store.Disk{testDisk(fileA, 0), testDisk(added, 1)}
+	})
+	if err := svc.Delete(ctx, testVMID, true); err != nil {
+		t.Fatalf("Delete portable with added disk: %v", err)
+	}
+	if _, err := os.Stat(fileA); !os.IsNotExist(err) {
+		t.Fatalf("portable disk should be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(extraDir); !os.IsNotExist(err) {
+		t.Fatalf("added disk dir should be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(pdir); err != nil {
+		t.Fatalf("portable dir must remain: %v", err)
+	}
+	if _, ok := st.Get(testVMID); ok {
+		t.Fatal("record still present after delete")
 	}
 }

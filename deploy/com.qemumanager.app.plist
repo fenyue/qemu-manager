@@ -10,7 +10,6 @@
     <string>serve</string>
     <string>--listen</string>
     <string>{{ADDR}}</string>
-    <string>--tls</string>
     <string>--data</string>
     <string>{{STATE_DIR}}</string>
     <string>--utm-root</string>
