@@ -106,12 +106,13 @@ export const api = {
     request(`/api/vms/${encodeURIComponent(id)}/networks`, { method: "POST", body }),
   removeNetwork: (id, index) =>
     request(`/api/vms/${encodeURIComponent(id)}/networks/${index}`, { method: "DELETE" }),
-  // 全局设置：GET 用于回填（密码永不回显，只带 password_set 布尔）；
-  // PUT 保存，ssh.password 缺省=保留、空串=清除、非空=设置。
+  // 全局设置：GET 返回 {ssh_hosts:[{id,ip,port,user,auth,password_set,private_key_set,passphrase_set}]}，
+  // 凭据永不回显；PUT 全量替换 ssh_hosts，凭据字段缺省=保留、空串=清除、非空=设置。
   getSettings: () => request("/api/settings"),
-  saveSettings: (body) => request("/api/settings", { method: "PUT", body }),
-  // 测试客户机 SSH 连接：ip 必填，port/user/password 缺省回落已保存凭据，
-  // 返回 {ok, message}，message 为后端生成的中文说明。
+  saveSettings: (sshHosts) =>
+    request("/api/settings", { method: "PUT", body: { ssh_hosts: sshHosts } }),
+  // 测试客户机 SSH 连接：已保存条目传 {host_id}，未保存新行传临时字段
+  // {ip,port,user,auth,password?,private_key?,passphrase?}，返回 {ok,message}（中文）。
   sshTest: (body) => request("/api/settings/ssh-test", { method: "POST", body }),
   // 修改登录密码：先验旧密码，旧密码错误时后端返回 401（中文 error）。
   changePassword: (body) => request("/api/auth/password", { method: "POST", body }),

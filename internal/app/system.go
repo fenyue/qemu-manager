@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"qemu-manager/internal/qmerr"
@@ -197,9 +198,60 @@ func (s *Service) fileOK(path string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
-// commandVersion runs `<tool> --version` with a 3 second grace and returns the
-// first non-empty line. It never routes through a shell.
+// versionProbeKey fingerprints one executable: replacing or rebuilding it
+// changes mtime or size, so the cached version is re-probed automatically.
+type versionProbeKey struct {
+	path    string
+	modTime time.Time
+	size    int64
+}
+
+var (
+	versionProbeMu    sync.Mutex
+	versionProbeCache = make(map[versionProbeKey]string)
+)
+
+// commandVersion runs `<tool> --version` and returns the first non-empty line.
+// Successful answers are cached for the life of the process by (path, mtime,
+// size), so the /api/system hot path does not spawn a child per request; a
+// failed probe stays uncached and retries on the next call.
 func commandVersion(ctx context.Context, path string) (string, error) {
+	return cachedVersionProbe(ctx, path, runCommandVersion)
+}
+
+// cachedVersionProbe memoises one probe result. The key includes the path plus
+// the file's mtime and size, so replacing or rebuilding the binary invalidates
+// the entry automatically; probes that fail are not cached.
+func cachedVersionProbe(ctx context.Context, path string, probe func(context.Context, string) (string, error)) (string, error) {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return probe(ctx, path)
+	}
+	key := versionProbeKey{path: path, modTime: st.ModTime(), size: st.Size()}
+	versionProbeMu.Lock()
+	cached, ok := versionProbeCache[key]
+	versionProbeMu.Unlock()
+	if ok {
+		return cached, nil
+	}
+	version, err := probe(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	versionProbeMu.Lock()
+	for old := range versionProbeCache {
+		if old.path == path {
+			delete(versionProbeCache, old)
+		}
+	}
+	versionProbeCache[key] = version
+	versionProbeMu.Unlock()
+	return version, nil
+}
+
+// runCommandVersion runs `<tool> --version` with a 3 second grace and returns
+// the first non-empty line. It never routes through a shell.
+func runCommandVersion(ctx context.Context, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--version")

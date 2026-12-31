@@ -1444,7 +1444,7 @@ input.conn-value {
   color: var(--muted);
 }
 
-/* 全局设置弹窗：四组表单以小标题分隔；服务器信息为只读标签/值两列。 */
+/* 全局设置弹窗：顶部三段页签；SSH 主机为逐条表单卡片，服务器信息为只读标签/值两列。 */
 .settings-group {
   margin-bottom: 16px;
   padding-bottom: 14px;
@@ -1481,6 +1481,113 @@ input.conn-value {
 
 .server-info-value {
   overflow-wrap: anywhere;
+}
+
+/* 全局设置页签：观感沿用 .tabs/.tab，但使用独立类名，避免与虚拟机设置
+   弹窗的页签切换（全局查询 .tabs .tab）互相干扰。 */
+.app-settings-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+
+.app-settings-tab {
+  border: none;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  padding: 7px 10px;
+  color: var(--muted);
+}
+
+.app-settings-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+.settings-modal .app-settings-tabs {
+  flex: 0 0 auto;
+}
+
+.settings-modal .app-settings-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.ssh-hosts-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.ssh-hosts-toolbar .hint {
+  margin-bottom: 0;
+}
+
+.ssh-hosts-toolbar button {
+  flex: 0 0 auto;
+}
+
+.ssh-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ssh-host-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+}
+
+.ssh-host-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.ssh-host-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ssh-host-badges {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ssh-host-badge {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ssh-host-badge.set {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  color: var(--ok);
+}
+
+.ssh-host-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.ssh-host-key-file-hint {
+  margin-top: -6px;
 }
 
 .setup-step-list {

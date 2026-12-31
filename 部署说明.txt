@@ -69,13 +69,13 @@ macOS 的 LaunchAgent 安装见 README.md 第 3 章；全部细节以 README.md 
    docker run 加 --device /dev/kvm）即可启用 kvm 加速；没有时服务自动
    退回 tcg 软件模拟（慢但可用）。macOS/Windows 宿主没有 KVM，始终 tcg。
 
-7. host 网络与局域网扫描
+7. host 网络
 
    compose 里 network_mode: host（注释模板）可跳过端口映射，服务直接
-   监听宿主 0.0.0.0:8787。设置页的局域网扫描走宿主协议栈逐 IP ping 以
-   发现桥接 VM 的真实 IP：bridge 模式下通常也可达，但宿主防火墙/NAT
-   可能干扰；需要完整桥接发现体验时优先 host 网络。NAT 客户机
-   （10.0.2.x 虚拟网段）不进宿主 ARP 表，扫描发现不了，属已知限制。
+   监听宿主 0.0.0.0:8787。设置页提供 SSH 主机列表（多台客户机的 IP 与
+   凭据），不再提供网段扫描配置；桥接客户机 IP 优先由 qemu-guest-agent
+   上报，未装 agent 时由宿主 ARP 表按 MAC 解析。NAT 客户机（10.0.2.x
+   虚拟网段）不进宿主 ARP 表，改由 QEMU 用户网络侧探测。
 
 8. 安全边界（务必阅读）
 
@@ -88,6 +88,12 @@ macOS 的 LaunchAgent 安装见 README.md 第 3 章；全部细节以 README.md 
    - 设置页的「测试连接」（SSH 凭据校验）当前不校验主机密钥（实现用
      ssh.InsecureIgnoreHostKey，防不了中间人）：建议仅在可信局域网使用；
      后续可加 known_hosts 校验。
+   - SSH 凭据加密边界：SSH 主机的密码/私钥/口令以 AES-256-GCM 加密存
+     于 /data/state/settings.json（0600），密钥为同目录同卷的
+     /data/state/settings.key（32 字节随机，0600）。这是静态存储保护
+     （防明文落盘与备份泄漏）：备份或迁移 Docker 卷时两者必须同时带走，
+     缺 key 时旧密文无法解密（按未配置凭据处理）；不防同一系统用户下的
+     进程读取。
    - 8787 是纯 HTTP，只暴露在可信局域网；公网加密请前置反向代理。
 
 9. 架构与固件差异
@@ -127,7 +133,23 @@ macOS 的 LaunchAgent 安装见 README.md 第 3 章；全部细节以 README.md 
    同样禁止对公网开放。
 
 
-三、常见问题
+三、发布自动化
+--------------
+
+推送 v* 标签（或在 Actions 里手动触发 workflow_dispatch 指定已有标签）后，
+GitHub Actions 自动完成全部发布，不再手工上传：
+
+- .github/workflows/release.yml：跑 gofmt/vet/test，创建对应 GitHub Release，
+  在 ubuntu 上构建 Linux amd64/arm64 便携包，在 macos-latest 上构建 macOS
+  全资产（qemu-manager-<版本>-macos-universal.tar.gz、
+  qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz、
+  qemu-10.2.2-darwin-arm64.zip 及各自 .sha256），全部挂载到该 Release
+  （同名资产覆盖）与 workflow artifacts。
+- .github/workflows/docker.yml：自动构建并推送 ghcr.io/fenyue/qemu-manager
+  的 linux/amd64、linux/arm64、linux/arm/v7 三架构镜像（含 latest 标签）。
+
+
+四、常见问题
 ------------
 
 - 登录页打不开：确认容器/服务已启动、端口映射正确（示例宿主端口 38787）、

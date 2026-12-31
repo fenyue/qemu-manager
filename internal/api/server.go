@@ -71,12 +71,14 @@ type Backend interface {
 	// string ("running"/"stopped"). Remote records run a probe-one round trip
 	// and persist the result; local records re-read the cached view.
 	RefreshRemoteState(id string) (string, error)
-	// Settings returns the settings-page view; the stored password never
-	// leaves the settings file (only the password_set boolean).
+	// Settings returns the settings-page view: the SSH host list with only the
+	// *_set credential booleans (credential values never leave settings.json).
 	Settings() app.SettingsView
-	// SetSettings validates, persists and immediately applies the form.
+	// SetSettings validates, persists and immediately applies the full SSH host
+	// list (entries absent from the request are deleted).
 	SetSettings(app.SettingsRequest) (app.SettingsView, error)
-	// SSHTest dials one guest SSH endpoint with password auth (5 s budget).
+	// SSHTest dials one guest SSH endpoint with stored (host_id) or temporary
+	// credentials, password or private key auth (5 s budget).
 	SSHTest(context.Context, app.SSHTestRequest) (app.SSHTestResult, error)
 	// ServerInfo returns the read-only server facts for the settings page.
 	ServerInfo(context.Context) app.ServerInfo

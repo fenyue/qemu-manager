@@ -180,13 +180,10 @@ const refs = {
   appSettingsDialog: $("dlg-app-settings"),
   appSettingsForm: $("form-app-settings"),
   appSettingsSave: $("btn-app-settings-save"),
-  appScanEnabled: $("app-scan-enabled"),
-  appScanCidrs: $("app-scan-cidrs"),
-  appSshPort: $("app-ssh-port"),
-  appSshUser: $("app-ssh-user"),
-  appSshPassword: $("app-ssh-password"),
-  appSshTestIp: $("app-ssh-test-ip"),
-  btnSshTest: $("btn-ssh-test"),
+  appSettingsTabs: $("app-settings-tabs"),
+  appSettingsHosts: $("app-ssh-hosts"),
+  btnSshHostAdd: $("btn-ssh-host-add"),
+  btnAppPwdChange: $("btn-app-pwd-change"),
   appPwdOld: $("app-pwd-old"),
   appPwdNew: $("app-pwd-new"),
   appPwdConfirm: $("app-pwd-confirm"),
@@ -2956,30 +2953,52 @@ async function runRemoteSync() {
 
 /* ------------------------------ 全局设置 ------------------------------ */
 
-// 全局设置弹窗：打开时并行拉取设置与服务器信息；密码永不回显，
-// 只按后端的 password_set 布尔切换占位文案。
+const APP_SETTINGS_TABS = new Set(["ssh", "password", "server"]);
+
+function switchAppSettingsTab(name) {
+  const target = APP_SETTINGS_TABS.has(name) ? name : "ssh";
+  for (const tab of refs.appSettingsTabs.querySelectorAll(".app-settings-tab")) {
+    const active = tab.dataset.appTab === target;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  for (const panel of refs.appSettingsForm.querySelectorAll(".app-settings-panel")) {
+    panel.hidden = panel.dataset.appPanel !== target;
+  }
+}
+
+// 全局设置弹窗：打开时并行拉取设置与服务器信息；凭据永不回显，
+// 只按后端的 *_set 布尔切换徽标与占位文案。
 async function openAppSettings() {
+  resetPasswordForm();
+  switchAppSettingsTab("ssh");
   openDialog(refs.appSettingsDialog);
-  refs.appSettingsSave.disabled = false;
+  // 主机列表读取完成前禁用保存：全量 PUT 语义下避免用空列表覆盖已存配置。
+  refs.appSettingsSave.disabled = true;
   void loadAppSettings();
   void loadServerInfo();
 }
 
+function resetPasswordForm() {
+  refs.appPwdOld.value = "";
+  refs.appPwdNew.value = "";
+  refs.appPwdConfirm.value = "";
+}
+
 async function loadAppSettings() {
+  clear(refs.appSettingsHosts);
+  refs.appSettingsHosts.appendChild(el("p", "hint", "读取中…"));
   try {
     const settings = await api.getSettings();
-    refs.appScanEnabled.checked = Boolean(settings?.scan_enabled);
-    refs.appScanCidrs.value = Array.isArray(settings?.scan_cidrs)
-      ? settings.scan_cidrs.join("\n")
-      : "";
-    const ssh = settings?.ssh ?? {};
-    refs.appSshPort.value =
-      Number.isInteger(ssh.port) && ssh.port > 0 ? String(ssh.port) : "";
-    refs.appSshUser.value = ssh.user ?? "";
-    refs.appSshPassword.value = "";
-    refs.appSshPassword.placeholder = ssh.password_set ? "已配置——留空保持不变" : "未设置";
+    renderSshHosts(Array.isArray(settings?.ssh_hosts) ? settings.ssh_hosts : []);
+    refs.appSettingsSave.disabled = false;
   } catch (err) {
     showError(err);
+    // 读取失败时保持保存禁用，防止误操作把已有配置清空。
+    clear(refs.appSettingsHosts);
+    refs.appSettingsHosts.appendChild(
+      el("p", "hint", "SSH 主机配置读取失败，请关闭后重新打开设置。"),
+    );
   }
 }
 
@@ -3015,96 +3034,376 @@ async function loadServerInfo() {
   }
 }
 
-// textarea 每行一个 CIDR：去首尾空白、丢空行；网段合法性由后端校验，
-// 校验失败时后端返回中文 error，走 showError 展示。
-function cidrsFromTextarea() {
-  return refs.appScanCidrs.value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+function sshField(labelText, control) {
+  const field = el("label", "field", labelText);
+  field.appendChild(control);
+  return field;
+}
+
+function renderSshHosts(hosts) {
+  clear(refs.appSettingsHosts);
+  for (const host of hosts) {
+    if (host && typeof host === "object") {
+      refs.appSettingsHosts.appendChild(createSshHostRow(host));
+    }
+  }
+  if (!refs.appSettingsHosts.querySelector(".ssh-host-row")) {
+    refs.appSettingsHosts.appendChild(
+      el("p", "hint ssh-hosts-empty", "尚未添加 SSH 主机，点击「新增主机」添加。"),
+    );
+  }
+  renumberSshHostRows();
+}
+
+function renumberSshHostRows() {
+  refs.appSettingsHosts.querySelectorAll(".ssh-host-row").forEach((row, index) => {
+    const title = row.querySelector(".ssh-host-title");
+    if (title) title.textContent = `主机 ${index + 1}`;
+  });
+}
+
+// 单条 SSH 主机行：含连接字段、认证方式切换（密码 / 私钥）与凭据三态输入。
+// 已保存条目的凭据输入框始终为空，placeholder 按 *_set 显示已配置与否。
+function createSshHostRow(host = {}) {
+  const id = typeof host.id === "string" && host.id ? host.id : "";
+  const auth = host.auth === "key" ? "key" : "password";
+  const passwordSet = Boolean(host.password_set);
+  const privateKeySet = Boolean(host.private_key_set);
+  const passphraseSet = Boolean(host.passphrase_set);
+
+  const row = el("div", "ssh-host-row");
+  if (id) row.dataset.hostId = id;
+  // 记住已保存的凭据标记，保存时据此清除切换认证方式后的对侧旧密文。
+  if (passwordSet) row.dataset.origPasswordSet = "1";
+  if (privateKeySet) row.dataset.origPrivateKeySet = "1";
+  if (passphraseSet) row.dataset.origPassphraseSet = "1";
+
+  const head = el("div", "ssh-host-head");
+  head.appendChild(el("span", "ssh-host-title", "主机"));
+  const badges = el("div", "ssh-host-badges");
+  const addBadge = (text, isSet) => {
+    badges.appendChild(el("span", `ssh-host-badge${isSet ? " set" : ""}`, text));
+  };
+  addBadge(passwordSet ? "密码已保存" : "密码未设置", passwordSet);
+  addBadge(privateKeySet ? "私钥已保存" : "私钥未设置", privateKeySet);
+  if (passphraseSet) addBadge("口令已保存", true);
+  if (!id) addBadge("未保存", false);
+  head.appendChild(badges);
+  const actions = el("div", "ssh-host-actions");
+  const testButton = el("button", "ssh-host-test", "测试连接");
+  testButton.type = "button";
+  const removeButton = el("button", "ssh-host-remove danger", "删除");
+  removeButton.type = "button";
+  actions.append(testButton, removeButton);
+  head.appendChild(actions);
+  row.appendChild(head);
+
+  const grid = el("div", "grid2");
+  const ipInput = el("input", "ssh-host-ip");
+  ipInput.type = "text";
+  ipInput.maxLength = 64;
+  ipInput.autocomplete = "off";
+  ipInput.spellcheck = false;
+  ipInput.placeholder = "例如 192.168.1.69";
+  ipInput.value = host.ip ?? "";
+  grid.appendChild(sshField("IP 地址", ipInput));
+
+  const portInput = el("input", "ssh-host-port");
+  portInput.type = "number";
+  portInput.min = "1";
+  portInput.max = "65535";
+  portInput.step = "1";
+  portInput.placeholder = "22";
+  portInput.value = Number.isInteger(host.port) && host.port > 0 ? String(host.port) : "";
+  grid.appendChild(sshField("端口", portInput));
+
+  const userInput = el("input", "ssh-host-user");
+  userInput.type = "text";
+  userInput.maxLength = 64;
+  userInput.autocomplete = "off";
+  userInput.spellcheck = false;
+  userInput.placeholder = "例如 root";
+  userInput.value = host.user ?? "";
+  grid.appendChild(sshField("用户名", userInput));
+
+  const authSelect = el("select", "ssh-host-auth");
+  for (const [value, label] of [["password", "账号密码"], ["key", "私钥"]]) {
+    const option = el("option", "", label);
+    option.value = value;
+    authSelect.appendChild(option);
+  }
+  authSelect.value = auth;
+  grid.appendChild(sshField("认证方式", authSelect));
+  row.appendChild(grid);
+
+  const passwordSection = el("div", "ssh-host-auth-section");
+  const passwordInput = el("input", "ssh-host-password");
+  passwordInput.type = "password";
+  passwordInput.autocomplete = "new-password";
+  passwordInput.spellcheck = false;
+  passwordInput.placeholder = passwordSet ? "已配置——留空保持不变" : "未设置";
+  passwordSection.appendChild(sshField("密码", passwordInput));
+  const passwordClear = el("input", "ssh-host-password-clear");
+  passwordClear.type = "checkbox";
+  const passwordClearLabel = el("label", "check");
+  passwordClearLabel.append(passwordClear, el("span", "", "清除已保存凭据"));
+  passwordSection.appendChild(passwordClearLabel);
+  row.appendChild(passwordSection);
+
+  const keySection = el("div", "ssh-host-auth-section");
+  const keyInput = el("textarea", "ssh-host-private-key");
+  keyInput.rows = 4;
+  keyInput.spellcheck = false;
+  keyInput.placeholder = privateKeySet
+    ? "已配置——留空保持不变（可粘贴新私钥或选择文件覆盖）"
+    : "粘贴私钥内容，或选择私钥文件";
+  keySection.appendChild(sshField("私钥内容", keyInput));
+
+  const fileInput = el("input", "ssh-host-key-file");
+  fileInput.type = "file";
+  keySection.appendChild(sshField("选择私钥文件", fileInput));
+  const fileHint = el("p", "hint ssh-host-key-file-hint", "");
+  fileHint.hidden = true;
+  keySection.appendChild(fileHint);
+
+  const passphraseInput = el("input", "ssh-host-passphrase");
+  passphraseInput.type = "password";
+  passphraseInput.autocomplete = "new-password";
+  passphraseInput.spellcheck = false;
+  passphraseInput.placeholder = passphraseSet ? "已配置——留空保持不变" : "未设置";
+  keySection.appendChild(sshField("私钥口令（可选）", passphraseInput));
+
+  const keyClear = el("input", "ssh-host-key-clear");
+  keyClear.type = "checkbox";
+  const keyClearLabel = el("label", "check");
+  keyClearLabel.append(keyClear, el("span", "", "清除已保存凭据（私钥与口令）"));
+  keySection.appendChild(keyClearLabel);
+  row.appendChild(keySection);
+
+  const syncAuth = () => {
+    const isKey = authSelect.value === "key";
+    passwordSection.hidden = isKey;
+    keySection.hidden = !isKey;
+  };
+  authSelect.addEventListener("change", syncAuth);
+  syncAuth();
+
+  // 私钥文件只在浏览器本地读成文本填入 textarea，不在保存前上传。
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      fileHint.hidden = true;
+      fileHint.textContent = "";
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      keyInput.value = typeof reader.result === "string" ? reader.result : "";
+      fileHint.hidden = false;
+      fileHint.textContent = `已读取私钥文件：${file.name}`;
+    };
+    reader.onerror = () => {
+      toast(`读取私钥文件失败：${file.name}`, "error");
+    };
+    reader.readAsText(file);
+  });
+
+  testButton.addEventListener("click", () => submitSshTest(row, testButton));
+  removeButton.addEventListener("click", () => {
+    row.remove();
+    if (!refs.appSettingsHosts.querySelector(".ssh-host-row")) {
+      refs.appSettingsHosts.appendChild(
+        el("p", "hint ssh-hosts-empty", "尚未添加 SSH 主机，点击「新增主机」添加。"),
+      );
+    }
+    renumberSshHostRows();
+  });
+
+  return row;
+}
+
+function addSshHostRow() {
+  const empty = refs.appSettingsHosts.querySelector(".ssh-hosts-empty");
+  if (empty) empty.remove();
+  const row = createSshHostRow({});
+  refs.appSettingsHosts.appendChild(row);
+  renumberSshHostRows();
+  row.querySelector(".ssh-host-ip")?.focus();
+  row.scrollIntoView?.({ block: "nearest" });
+}
+
+function readSshHostRow(row) {
+  return {
+    id: row.dataset.hostId || "",
+    ip: row.querySelector(".ssh-host-ip").value.trim(),
+    portText: row.querySelector(".ssh-host-port").value.trim(),
+    user: row.querySelector(".ssh-host-user").value.trim(),
+    auth: row.querySelector(".ssh-host-auth").value === "key" ? "key" : "password",
+    password: row.querySelector(".ssh-host-password").value,
+    passwordClear: row.querySelector(".ssh-host-password-clear").checked,
+    privateKey: row.querySelector(".ssh-host-private-key").value,
+    passphrase: row.querySelector(".ssh-host-passphrase").value,
+    keyClear: row.querySelector(".ssh-host-key-clear").checked,
+  };
+}
+
+// 私钥文本保留结尾换行，避免去掉 END 行后的换行导致 PEM 解析失败。
+function privateKeyFromTextarea(text) {
+  const trimmed = String(text ?? "").trim();
+  return trimmed ? `${trimmed}\n` : "";
+}
+
+// 空端口返回 null（后端按默认 22 处理）；非法输入返回 { ok: false }。
+function parseSshPortText(text) {
+  if (!text) return { ok: true, port: null };
+  if (!/^\d+$/.test(text)) return { ok: false, port: null };
+  const port = Number(text);
+  if (port < 1 || port > 65535) return { ok: false, port: null };
+  return { ok: true, port };
+}
+
+// 收集所有主机行并转成 PUT /api/settings 的 ssh_hosts 数组；
+// 校验失败返回 null 并已提示、切回 SSH 主机页签。
+function collectSshHosts() {
+  const rows = refs.appSettingsHosts.querySelectorAll(".ssh-host-row");
+  const hosts = [];
+  for (const row of rows) {
+    const data = readSshHostRow(row);
+    if (!data.ip) {
+      switchAppSettingsTab("ssh");
+      toast("请填写 SSH 主机的 IP 地址", "error");
+      row.querySelector(".ssh-host-ip").focus();
+      return null;
+    }
+    const parsedPort = parseSshPortText(data.portText);
+    if (!parsedPort.ok) {
+      switchAppSettingsTab("ssh");
+      toast("SSH 端口需为 1-65535 的整数", "error");
+      row.querySelector(".ssh-host-port").focus();
+      return null;
+    }
+    const payload = { ip: data.ip, user: data.user, auth: data.auth };
+    if (data.id) payload.id = data.id;
+    if (parsedPort.port !== null) payload.port = parsedPort.port;
+    // 凭据三态：勾选清除传 ""，输入非空传新值，否则不传=保留原凭据。
+    // 切换认证方式后显式清除对侧旧密文（password 模式清私钥/口令，key
+    // 模式清密码），避免保存后磁盘上仍残留另一种认证方式的旧凭据。
+    if (data.auth === "password") {
+      if (row.dataset.origPrivateKeySet === "1" || row.dataset.origPassphraseSet === "1") {
+        payload.private_key = "";
+        payload.passphrase = "";
+      }
+      if (data.passwordClear) payload.password = "";
+      else if (data.password) payload.password = data.password;
+    } else {
+      if (row.dataset.origPasswordSet === "1") payload.password = "";
+      if (data.keyClear) {
+        payload.private_key = "";
+        payload.passphrase = "";
+      } else {
+        const privateKey = privateKeyFromTextarea(data.privateKey);
+        if (privateKey) payload.private_key = privateKey;
+        if (data.passphrase) payload.passphrase = data.passphrase;
+      }
+    }
+    hosts.push(payload);
+  }
+  return hosts;
 }
 
 async function submitAppSettings(event) {
   event.preventDefault();
-  const portText = refs.appSshPort.value.trim();
-  const port = Number.parseInt(portText, 10);
-  if (portText && (!Number.isInteger(port) || port < 1 || port > 65535)) {
-    toast("SSH 端口需为 1-65535 的整数", "error");
-    refs.appSshPort.focus();
+  // 「登录密码」页签内按回车也会触发本表单 submit；此时不能保存 SSH 主机，
+  // 提示使用「修改密码」按钮，避免误触全量保存。
+  const activeTab = refs.appSettingsTabs.querySelector(".app-settings-tab.active")?.dataset.appTab;
+  if (activeTab === "password") {
+    toast("请在「登录密码」页签点击「修改密码」按钮", "error");
     return;
   }
-  const oldPwd = refs.appPwdOld.value;
-  const newPwd = refs.appPwdNew.value;
-  const confirmPwd = refs.appPwdConfirm.value;
-  if (oldPwd || newPwd || confirmPwd) {
-    if (!oldPwd) {
-      toast("修改登录密码需要先输入当前密码", "error");
-      refs.appPwdOld.focus();
-      return;
-    }
-    if (!newPwd) {
-      toast("请输入新密码", "error");
-      refs.appPwdNew.focus();
-      return;
-    }
-    if (newPwd !== confirmPwd) {
-      toast("两次输入的新密码不一致", "error");
-      refs.appPwdConfirm.focus();
-      return;
-    }
-  }
+  // 初始读取未完成或读取失败时保存保持禁用，避免用空列表覆盖已存主机。
+  if (refs.appSettingsSave.disabled) return;
+  const hosts = collectSshHosts();
+  if (!hosts) return;
   refs.appSettingsSave.disabled = true;
   try {
-    const ssh = { user: refs.appSshUser.value.trim() };
-    if (Number.isInteger(port)) ssh.port = port;
-    // 密码只在输入非空时携带（缺省=保留），避免把已存密码误清掉。
-    if (refs.appSshPassword.value) ssh.password = refs.appSshPassword.value;
-    await api.saveSettings({
-      scan_enabled: refs.appScanEnabled.checked,
-      scan_cidrs: cidrsFromTextarea(),
-      ssh,
-    });
+    const saved = await api.saveSettings(hosts);
     toast("设置已保存", "success");
-    if (oldPwd && newPwd) {
-      try {
-        await api.changePassword({ old_password: oldPwd, new_password: newPwd });
-        toast("密码已修改", "success");
-        refs.appPwdOld.value = "";
-        refs.appPwdNew.value = "";
-        refs.appPwdConfirm.value = "";
-      } catch (err) {
-        // 旧密码错误等情况：扫描/SSH 已保存成功，只有登录密码没改成——
-        // 分开说明避免误解，保留弹窗与输入让用户改完再存。
-        const reason =
-          err instanceof ApiError ? friendlyErrorMessage(err) : String(err?.message ?? err);
-        toast(`设置已保存；登录密码未修改：${reason}`, "error");
-        refs.appSettingsSave.disabled = false;
-        return;
-      }
-    }
-    closeDialog(refs.appSettingsDialog);
+    if (Array.isArray(saved?.ssh_hosts)) renderSshHosts(saved.ssh_hosts);
+    else void loadAppSettings();
   } catch (err) {
     showError(err);
+  } finally {
     refs.appSettingsSave.disabled = false;
   }
 }
 
-// 测试客户机 SSH 连接：只携带非空字段，未填的由后端回落已保存凭据。
-async function submitSshTest() {
-  const ip = refs.appSshTestIp.value.trim();
-  if (!ip) {
-    toast("请填写要测试的客户机 IP", "error");
-    refs.appSshTestIp.focus();
+// 登录密码页签的「修改密码」：校验三项后调 /api/auth/password。
+async function submitPasswordChange() {
+  const oldPwd = refs.appPwdOld.value;
+  const newPwd = refs.appPwdNew.value;
+  const confirmPwd = refs.appPwdConfirm.value;
+  if (!oldPwd) {
+    toast("修改登录密码需要先输入当前密码", "error");
+    refs.appPwdOld.focus();
     return;
   }
-  const body = { ip };
-  const port = Number.parseInt(refs.appSshPort.value, 10);
-  if (Number.isInteger(port) && port >= 1 && port <= 65535) body.port = port;
-  const user = refs.appSshUser.value.trim();
-  if (user) body.user = user;
-  if (refs.appSshPassword.value) body.password = refs.appSshPassword.value;
-  refs.btnSshTest.disabled = true;
-  refs.btnSshTest.textContent = "测试中…";
+  if (!newPwd) {
+    toast("请输入新密码", "error");
+    refs.appPwdNew.focus();
+    return;
+  }
+  if (newPwd !== confirmPwd) {
+    toast("两次输入的新密码不一致", "error");
+    refs.appPwdConfirm.focus();
+    return;
+  }
+  refs.btnAppPwdChange.disabled = true;
+  try {
+    await api.changePassword({ old_password: oldPwd, new_password: newPwd });
+    toast("密码已修改", "success");
+    resetPasswordForm();
+  } catch (err) {
+    showError(err);
+  } finally {
+    refs.btnAppPwdChange.disabled = false;
+  }
+}
+
+// 测试客户机 SSH 连接：已保存条目带 host_id（未重新输入的凭据由后端回落
+// 已保存值），未保存新行用临时字段；勾选清除时明确按无凭据测试。
+async function submitSshTest(row, button) {
+  const data = readSshHostRow(row);
+  if (!data.ip) {
+    switchAppSettingsTab("ssh");
+    toast("请填写要测试的客户机 IP", "error");
+    row.querySelector(".ssh-host-ip").focus();
+    return;
+  }
+  const parsedPort = parseSshPortText(data.portText);
+  if (!parsedPort.ok) {
+    switchAppSettingsTab("ssh");
+    toast("SSH 端口需为 1-65535 的整数", "error");
+    row.querySelector(".ssh-host-port").focus();
+    return;
+  }
+  const body = { ip: data.ip, user: data.user, auth: data.auth };
+  if (parsedPort.port !== null) body.port = parsedPort.port;
+  const clearing = data.auth === "password" ? data.passwordClear : data.keyClear;
+  if (data.id && !clearing) body.host_id = data.id;
+  if (data.auth === "password") {
+    if (data.passwordClear) body.password = "";
+    else if (data.password) body.password = data.password;
+  } else if (data.keyClear) {
+    body.private_key = "";
+    body.passphrase = "";
+  } else {
+    const privateKey = privateKeyFromTextarea(data.privateKey);
+    if (privateKey) body.private_key = privateKey;
+    if (data.passphrase) body.passphrase = data.passphrase;
+  }
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "测试中…";
   try {
     const result = await api.sshTest(body);
     if (result?.ok) toast(result.message || "SSH 连接成功", "success");
@@ -3112,8 +3411,8 @@ async function submitSshTest() {
   } catch (err) {
     showError(err);
   } finally {
-    refs.btnSshTest.disabled = false;
-    refs.btnSshTest.textContent = "测试连接";
+    button.disabled = false;
+    button.textContent = original;
   }
 }
 
@@ -3140,7 +3439,12 @@ function bindEvents() {
   refs.remoteForm.addEventListener("submit", submitRemoteConfig);
   refs.btnAppSettings.addEventListener("click", openAppSettings);
   refs.appSettingsForm.addEventListener("submit", submitAppSettings);
-  refs.btnSshTest.addEventListener("click", submitSshTest);
+  refs.appSettingsTabs.addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-app-tab]");
+    if (tab) switchAppSettingsTab(tab.dataset.appTab);
+  });
+  refs.btnSshHostAdd.addEventListener("click", addSshHostRow);
+  refs.btnAppPwdChange.addEventListener("click", submitPasswordChange);
   refs.settingsForm.addEventListener("submit", submitSettings);
   $("settings-net-mode").addEventListener("change", syncSettingsNetworkMode);
   $("settings-ssh").addEventListener("change", syncSettingsNetworkMode);

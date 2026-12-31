@@ -2,10 +2,12 @@ package qemu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1028,5 +1030,160 @@ func TestBridgeMACExtraNetwork(t *testing.T) {
 	}
 	if got := bridgeMAC(&store.VM{Network: &store.Network{Mode: "user", MAC: "52:54:00:AA:BB:CC"}}); got != "" {
 		t.Fatalf("bridgeMAC user-only = %q, want empty", got)
+	}
+}
+
+// TestWaitForQMPReady: an accepted QMP peer yields a live client right away.
+func TestWaitForQMPReady(t *testing.T) {
+	cfg := config.Config{StateDir: t.TempDir(), StartupTimeout: 2 * time.Second}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+	sock := startQMPStub(t)
+	proc := &Process{PID: os.Getpid(), WaitCh: make(chan Exit, 1)}
+	client, exited, err := m.waitForQMP(context.Background(), proc, sock)
+	if err != nil || exited != nil || client == nil {
+		t.Fatalf("waitForQMP = client %v exited %+v err %v; want client, nil exit, nil err", client, exited, err)
+	}
+	defer func() { _ = client.Close() }()
+	if status, err := client.Status(context.Background()); err != nil || status != "running" {
+		t.Fatalf("client status = %q err=%v, want running", status, err)
+	}
+}
+
+// TestWaitForQMPImmediateExit: a child that dies during startup surfaces its
+// exit result instead of the last dial error.
+func TestWaitForQMPImmediateExit(t *testing.T) {
+	cfg := config.Config{StateDir: t.TempDir(), StartupTimeout: 2 * time.Second}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+	waitCh := make(chan Exit, 1)
+	waitCh <- Exit{Code: 7}
+	proc := &Process{PID: os.Getpid(), WaitCh: waitCh}
+	client, exited, err := m.waitForQMP(context.Background(), proc, filepath.Join(t.TempDir(), "absent.sock"))
+	if err != nil || client != nil || exited == nil || exited.Code != 7 {
+		t.Fatalf("waitForQMP = client %v exited %+v err %v; want exit code 7", client, exited, err)
+	}
+}
+
+// TestWaitForQMPClosedWaitChUnknownExit: a closed WaitCh means the process
+// exited but its exit code is unknown; it must not read the zero value as a
+// clean exit.
+func TestWaitForQMPClosedWaitChUnknownExit(t *testing.T) {
+	cfg := config.Config{StateDir: t.TempDir(), StartupTimeout: 2 * time.Second}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+	waitCh := make(chan Exit)
+	close(waitCh)
+	proc := &Process{PID: os.Getpid(), WaitCh: waitCh}
+	client, exited, err := m.waitForQMP(context.Background(), proc, filepath.Join(t.TempDir(), "absent.sock"))
+	if err != nil || client != nil || exited == nil {
+		t.Fatalf("waitForQMP = client %v exited %+v err %v; want unknown exit", client, exited, err)
+	}
+	if exited.Code != -1 {
+		t.Fatalf("closed WaitCh exit code = %d, want -1 (unknown, not zero-value clean exit)", exited.Code)
+	}
+}
+
+// TestWaitForQMPContextCanceled: a canceled context returns context.Canceled
+// immediately.
+func TestWaitForQMPContextCanceled(t *testing.T) {
+	cfg := config.Config{StateDir: t.TempDir(), StartupTimeout: 2 * time.Second}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	proc := &Process{PID: os.Getpid(), WaitCh: make(chan Exit, 1)}
+	client, exited, err := m.waitForQMP(ctx, proc, filepath.Join(t.TempDir(), "absent.sock"))
+	if !errors.Is(err, context.Canceled) || client != nil || exited != nil {
+		t.Fatalf("waitForQMP canceled = client %v exited %+v err %v, want context.Canceled", client, exited, err)
+	}
+}
+
+// TestWaitForQMPTimeoutNotCanceled: a peer that accepts the QMP socket but
+// never greets makes the Dial attempt hit its own deadline. When the startup
+// window expires the result must be a QMP-not-ready error, never a
+// cancellation error, so Start does not misreport "启动被取消".
+func TestWaitForQMPTimeoutNotCanceled(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "qmt-silent-")
+	if err != nil {
+		t.Fatalf("mkdtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "q.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				select {
+				case <-done:
+				case <-time.After(4 * time.Second):
+				}
+			}(conn)
+		}
+	}()
+
+	cfg := config.Config{StateDir: t.TempDir(), StartupTimeout: 60 * time.Millisecond}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+	proc := &Process{PID: os.Getpid(), WaitCh: make(chan Exit, 1)}
+	start := time.Now()
+	client, exited, err := m.waitForQMP(context.Background(), proc, sock)
+	if client != nil || exited != nil || err == nil {
+		t.Fatalf("waitForQMP silent QMP = client %v exited %+v err %v; want error", client, exited, err)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("startup timeout misreported as cancellation: %v", err)
+	}
+	if !strings.Contains(err.Error(), "QMP") {
+		t.Fatalf("timeout error must mention QMP readiness, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("waitForQMP took %v, too long", elapsed)
+	}
+}
+
+// TestManagerGuestIPsKickRefreshesImmediately: a kick wakes the guestIPsLoop
+// right away instead of waiting for the 5 s ticker.
+func TestManagerGuestIPsKickRefreshesImmediately(t *testing.T) {
+	cfg := config.Config{StateDir: t.TempDir()}
+	m := NewManager(cfg, nil)
+	defer m.Shutdown()
+
+	endpoint := fakeQGA(t, func(conn net.Conn, line string) {
+		_, _ = conn.Write([]byte(qgaSampleResponse))
+	})
+	const id = "99999999-9999-4999-8999-999999999999"
+	m.mu.Lock()
+	m.runtimes[id] = &Runtime{State: StateRunning, QGAEndpoint: endpoint}
+	m.mu.Unlock()
+
+	start := time.Now()
+	m.kickGuestIPs()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ips, state := m.GuestIPs(id)
+		if state == IPStateOK && len(ips) > 0 && ips[0] == "10.0.2.15" {
+			if elapsed := time.Since(start); elapsed >= guestIPsRefreshInterval {
+				t.Fatalf("kick refresh took %v; must be well under the %v ticker", elapsed, guestIPsRefreshInterval)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("kick did not refresh guest IPs within 2s: ips=%v state=%q", ips, state)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

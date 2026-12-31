@@ -117,9 +117,9 @@ func New(cfg config.Config, st *store.Store, mgr qemu.Controller, log *slog.Logg
 		refreshInterval: defaultRefreshInterval,
 		refreshThrottle: defaultRefreshThrottle,
 	}
-	// Persisted settings apply at startup too: a saved scan config keeps
-	// driving IP discovery across restarts without the settings page.
-	s.applyScanConfig(s.settings.Load())
+	// 启动时读取并校验 settings.json：旧版/损坏文件在此记录告警并回退默认配置。
+	// 网段扫描配置已从设置页移除，不再向 qemu.Manager 推送扫描配置。
+	s.settings.Load()
 	s.probeBindable = func(vm *store.VM, port int) error {
 		return qemu.ProbeBindable(cfg, vm, port)
 	}

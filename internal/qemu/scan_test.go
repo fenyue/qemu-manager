@@ -237,6 +237,9 @@ func TestScanKickThrottle(t *testing.T) {
 	if kickSubnetScan([]string{"192.168.1.0/24"}) {
 		t.Fatal("immediate second kick must be throttled")
 	}
+	// Let the second round finish before the deferred seam restore; otherwise
+	// its ping goroutines can read scanPingIP while the test writes it back.
+	waitFor(t, func() bool { return !scanInFlightLocked() }, 2*time.Second)
 }
 
 func TestScanKickSkipsEmptyCIDRs(t *testing.T) {

@@ -64,7 +64,7 @@ qemu-manager/                 # 发行目录
   isos/                       # 放 ISO 的默认目录
 ```
 
-GitHub Releases 的 Linux 便携包由 `.github/workflows/release.yml` 在 GitHub Actions 上在线构建：`qemu-manager-<版本>-linux-amd64.tar.gz` 与 `qemu-manager-<版本>-linux-arm64.tar.gz`（同一个 `qemu-manager/` 目录结构，各带 `.sha256`）。推送 `v*` 标签会自动跑 gofmt/vet/test 并构建上传；已有标签可在 Actions 里用 workflow_dispatch 补挂。
+GitHub Releases 的 Linux 与 macOS 便携包由 `.github/workflows/release.yml` 在 GitHub Actions 上在线构建：Linux 产出 `qemu-manager-<版本>-linux-amd64.tar.gz` 与 `qemu-manager-<版本>-linux-arm64.tar.gz`（同一个 `qemu-manager/` 目录结构）；macOS 产出 `qemu-manager-<版本>-macos-universal.tar.gz`（arm64 + x86_64 通用二进制）与 `qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz`（内置 QEMU 10.2.2 离线目录、start.sh、README、部署说明与桥接脚本），各带 `.sha256`。推送 `v*` 标签会自动跑 gofmt/vet/test、创建对应 Release 并把全部资产挂载上去；已有标签可在 Actions 里用 workflow_dispatch 补挂。
 
 - 配置查找顺序：`--config` → 可执行文件同目录 `config.json` → 状态目录 `config.json`；优先级 **命令行 > 环境变量 > config.json > 平台默认**。
 - 配置里的相对路径按 config.json 所在目录解析，所以整个目录可以整体拷走。
@@ -433,7 +433,7 @@ bash -n scripts/*.sh
 
 `scripts/build-dist.sh` 设置 `BUNDLE_HOST_QEMU=1` 时会给宿主平台包内置一份可搬迁 QEMU（约 374 MB）；macOS 宿主走 `install-qemu --auto`，固定打包 10.2.2 而不是开发机 Homebrew 里的版本；否则解压后运行 `install-qemu`。
 
-GitHub Actions 工作流 `.github/workflows/release.yml`：推送 `v*` 标签（或手动 workflow_dispatch 指定已有标签）时在 ubuntu 上跑 gofmt/vet/test，并交叉构建 `linux/amd64`、`linux/arm64` 便携包，上传到对应 Release 与 workflow artifacts。
+发布自动化：推送 `v*` 标签（或手动 workflow_dispatch 指定已有标签）后，`.github/workflows/release.yml` 自动完成 gofmt/vet/test、创建对应 GitHub Release，并在 ubuntu 上构建 `linux/amd64`、`linux/arm64` 便携包、在 macos-latest 上构建 macOS 全资产（`qemu-manager-<版本>-macos-universal.tar.gz`、`qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz`、`qemu-10.2.2-darwin-arm64.zip` 及各自 `.sha256`），全部挂载到该 Release（同名资产覆盖）与 workflow artifacts，不再手工上传；同时 `.github/workflows/docker.yml` 自动构建推送 `linux/amd64`、`linux/arm64`、`linux/arm/v7` 三架构 GHCR 镜像。
 
 完整端到端验收（UTM 手动停止/恢复、导入、启停、改内存、新建/删除、hash 不变、LaunchAgent）见 `docs/acceptance.md`（设计与实施拆分在 `docs/design.md`、`docs/plan.md`）。编码阶段不会真实执行 `install-service`/`uninstall-service`，也不会启动 QEMU。
 
@@ -483,15 +483,16 @@ compose 示例含：卷挂载、`/dev/kvm`（注释模板）、`network_mode: ho
 
 首次登录账号默认 `admin`。推荐用 `QM_PASSWORD` 环境变量初始化密码；不设则按裸机逻辑在 `/data/state/initial-password.txt` 写入默认凭据（0600）——首次登录后立即改密并删除该文件。
 
-### 14.4 host 网络与局域网扫描
+### 14.4 host 网络
 
-`network_mode: host` 跳过端口映射，服务直接监听宿主 `0.0.0.0:8787`。设置页的局域网扫描用于发现桥接 VM 的真实 IP：扫描走宿主网络协议栈逐 IP ping，bridge（端口映射）模式下出站 ping 通常也经宿主协议栈可达，但宿主防火墙/NAT 规则可能干扰；需要完整桥接发现体验（含 ARP 表读取）时优先 host 网络。NAT 客户机（10.0.2.x 虚拟网段）本就不进宿主 ARP 表，扫描发现不了，属已知限制。
+`network_mode: host` 跳过端口映射，服务直接监听宿主 `0.0.0.0:8787`。设置页现在管理的是 SSH 主机列表（多台客户机的 IP 与凭据），不再提供网段扫描配置；桥接客户机的 IP 优先由 qemu-guest-agent 上报，未装 agent 时由宿主机 ARP 表按 MAC 解析（详见上文“客户机 IP”），NAT 客户机（10.0.2.x 虚拟网段）不进宿主 ARP 表，改由 QEMU 用户网络侧探测。
 
 ### 14.5 安全边界（重要）
 
 - **容器内删除功能不可用，属预期行为**：删除 VM 要求「TCP 回环来源 + Host 为 localhost + 本机管理口令」双重门（回环安全边界，无豁免开关）。容器里 Web 请求经端口映射/网桥进入，来源不再是回环，`DELETE /api/vms/{id}` 一律 403 `delete_forbidden`。需要删除 VM 时在宿主机用二进制部署的管理面操作。
 - **禁止把 5910-5999（VNC）与 2200-2299（SSH）映射到公网**：VNC 无密码，外部访问必须且只经 8787 的 noVNC 代理（有登录会话与写 token 保护）。同理不要映射 4400-4499（串口）。
 - 设置页的「测试连接」（SSH 凭据校验）当前**不校验主机密钥**（实现用 `ssh.InsecureIgnoreHostKey`，防不了中间人）：建议仅在可信局域网使用；后续可加 known_hosts 校验。
+- **SSH 凭据加密边界**：SSH 主机的密码/私钥/口令以 AES-256-GCM 加密存放在 `/data/state/settings.json`（0600），加密密钥为同目录同卷的 `/data/state/settings.key`（32 字节随机，0600）。这是静态存储保护（防明文落盘与备份泄漏）：备份或迁移 Docker 卷时 `settings.json` 与 `settings.key` 必须同时带走，缺 key 时旧密文无法解密（按未配置凭据处理）；不防同一系统用户下的进程读取（它们本来就能读状态目录与密钥文件）。
 - 8787 是纯 HTTP：只暴露在可信局域网；需要公网加密请前置反向代理终止 HTTPS。
 
 ### 14.6 架构与固件差异

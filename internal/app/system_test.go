@@ -143,3 +143,62 @@ func TestSystemMissingTool(t *testing.T) {
 		t.Fatalf("missing qemu not reported: %+v", info.QEMU)
 	}
 }
+
+func TestCommandVersionCacheInvalidatesOnFileChange(t *testing.T) {
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "fake-qemu")
+	if err := os.WriteFile(tool, []byte("qemu-v1"), 0o755); err != nil {
+		t.Fatalf("write tool: %v", err)
+	}
+	calls := 0
+	probe := func(_ context.Context, path string) (string, error) {
+		calls++
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	}
+
+	first, err := cachedVersionProbe(context.Background(), tool, probe)
+	if err != nil || first != "qemu-v1" {
+		t.Fatalf("first probe = %q, %v", first, err)
+	}
+	second, err := cachedVersionProbe(context.Background(), tool, probe)
+	if err != nil || second != first {
+		t.Fatalf("second probe = %q, %v", second, err)
+	}
+	if calls != 1 {
+		t.Fatalf("cached probe ran %d times, want 1", calls)
+	}
+
+	// Replacing the file (new size and mtime) must bypass the cached answer.
+	if err := os.WriteFile(tool, []byte("qemu-version-2"), 0o755); err != nil {
+		t.Fatalf("replace tool: %v", err)
+	}
+	third, err := cachedVersionProbe(context.Background(), tool, probe)
+	if err != nil || third != "qemu-version-2" {
+		t.Fatalf("probe after change = %q, %v", third, err)
+	}
+	if calls != 2 {
+		t.Fatalf("probe after change ran %d times total, want 2", calls)
+	}
+
+	// A failed probe is not cached, so the next call retries.
+	failing := func(context.Context, string) (string, error) {
+		calls++
+		return "", os.ErrNotExist
+	}
+	if err := os.WriteFile(tool, []byte("qemu-version-3-is-new"), 0o755); err != nil {
+		t.Fatalf("replace tool again: %v", err)
+	}
+	if _, err := cachedVersionProbe(context.Background(), tool, failing); err == nil {
+		t.Fatal("failing probe must return an error")
+	}
+	if _, err := cachedVersionProbe(context.Background(), tool, failing); err == nil {
+		t.Fatal("failing probe must retry and return an error")
+	}
+	if calls != 4 {
+		t.Fatalf("failing probe ran %d times total, want 4 (two retries)", calls)
+	}
+}

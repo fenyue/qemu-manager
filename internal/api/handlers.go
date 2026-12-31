@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -419,19 +420,37 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles})
 }
 
-// handleSettingsGet returns the settings view. The stored password never
-// appears in the payload — only the password_set boolean.
+// handleSettingsGet returns the settings view: the SSH host list with only the
+// *_set credential booleans (credential values never appear in the payload).
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.backend.Settings())
+	view := s.backend.Settings()
+	if view.SSHHosts == nil {
+		view.SSHHosts = []app.SSHHostView{}
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
-// handleSettingsPut validates and applies the settings form. The password
+// handleSettingsPut validates and applies the full SSH host list. Credential
 // field semantics are fixed in the contract: absent = keep, "" = clear,
 // non-empty = set.
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
-	var req app.SettingsRequest
-	if err := decodeJSON(w, r, &req, false); err != nil {
+	// The full-replacement contract must not let a missing or null ssh_hosts
+	// wipe every stored host: reject both and require an explicit [] to clear.
+	var raw map[string]json.RawMessage
+	if err := decodeJSON(w, r, &raw, false); err != nil {
 		writeError(w, err)
+		return
+	}
+	hostsRaw, ok := raw["ssh_hosts"]
+	if !ok || bytes.Equal(bytes.TrimSpace(hostsRaw), []byte("null")) {
+		writeError(w, qmerr.New(qmerr.CodeInvalidArgument, http.StatusBadRequest,
+			"缺少 ssh_hosts 字段（清空请显式传 []）"))
+		return
+	}
+	var req app.SettingsRequest
+	if err := json.Unmarshal(hostsRaw, &req.SSHHosts); err != nil {
+		writeError(w, qmerr.Wrap(qmerr.CodeInvalidArgument, http.StatusBadRequest,
+			"ssh_hosts 字段格式不正确（应为数组）", err))
 		return
 	}
 	view, err := s.backend.SetSettings(req)
@@ -439,11 +458,14 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if view.SSHHosts == nil {
+		view.SSHHosts = []app.SSHHostView{}
+	}
 	writeJSON(w, http.StatusOK, view)
 }
 
-// handleSSHTest tries one SSH password login against a guest with the given
-// (or stored) credentials.
+// handleSSHTest tries one SSH login against a guest with a stored host
+// (host_id) or temporary credentials.
 func (s *Server) handleSSHTest(w http.ResponseWriter, r *http.Request) {
 	var req app.SSHTestRequest
 	if err := decodeJSON(w, r, &req, false); err != nil {

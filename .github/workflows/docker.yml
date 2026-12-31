@@ -1,3 +1,6 @@
+# 与 release.yml 分工：本工作流在推 v* 标签（或手动 workflow_dispatch）时自动
+# 构建并推送 linux/amd64、linux/arm64、linux/arm/v7 三架构 GHCR 镜像；
+# release.yml 负责 gofmt/vet/test、Linux/macOS 便携包构建与 GitHub Release 资产挂载。
 name: docker-image
 
 on:

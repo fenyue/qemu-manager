@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach Linux assets to (e.g. v0.2.5)"
+        description: "Existing release tag to attach assets to (e.g. v0.2.5)"
         required: true
         type: string
       ref:
@@ -42,8 +42,36 @@ jobs:
       - name: go test
         run: go test ./...
 
-  build-linux:
+  # 统一先建好 Release：build-linux 与 build-macos 并行执行，都往同一个 Release 挂资产。
+  ensure-release:
     needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure GitHub Release exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="$TAG_INPUT"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) echo "tag must start with v: $TAG" >&2; exit 1 ;;
+          esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+            echo "created release $TAG"
+          fi
+
+  build-linux:
+    needs: [test, ensure-release]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -60,9 +88,11 @@ jobs:
       - name: Resolve version metadata
         id: meta
         shell: bash
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+            TAG="$TAG_INPUT"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -124,3 +154,126 @@ jobs:
           else
             echo "::notice::GitHub Release $TAG does not exist yet; Linux assets remain in this workflow run's artifacts"
           fi
+
+  build-macos:
+    needs: [test, ensure-release]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || inputs.tag || github.ref_name }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Resolve version metadata
+        id: meta
+        shell: bash
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="$TAG_INPUT"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) VERSION="${TAG#v}" ;;
+            *) echo "tag must start with v: $TAG" >&2; exit 1 ;;
+          esac
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+      - name: Build darwin arm64 and amd64
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          mkdir -p stage/bin
+          for ARCH in arm64 amd64; do
+            echo "==> darwin/$ARCH"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
+              -o "stage/bin/qemu-manager-darwin-${ARCH}" ./cmd/qemu-manager
+          done
+      - name: Create universal binary and ad-hoc sign
+        shell: bash
+        run: |
+          lipo -create \
+            -output stage/bin/qemu-manager-universal \
+            stage/bin/qemu-manager-darwin-arm64 \
+            stage/bin/qemu-manager-darwin-amd64
+          codesign --force --sign - --identifier com.qemumanager.app stage/bin/qemu-manager-universal
+          lipo -info stage/bin/qemu-manager-universal
+          codesign --verify --verbose=2 stage/bin/qemu-manager-universal
+      - name: Package universal tarball
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          mkdir -p stage/universal
+          cp stage/bin/qemu-manager-universal stage/universal/qemu-manager
+          chmod +x stage/universal/qemu-manager
+          tar -C stage/universal -czf "qemu-manager-${VERSION}-macos-universal.tar.gz" qemu-manager
+          shasum -a 256 "qemu-manager-${VERSION}-macos-universal.tar.gz" \
+            > "qemu-manager-${VERSION}-macos-universal.tar.gz.sha256"
+          ls -l "qemu-manager-${VERSION}-macos-universal.tar.gz" \
+            "qemu-manager-${VERSION}-macos-universal.tar.gz.sha256"
+      - name: Download pinned QEMU offline archive
+        shell: bash
+        run: |
+          curl -fL --retry 3 --retry-delay 2 \
+            -o qemu-10.2.2-darwin-arm64.zip \
+            "https://github.com/fenyue/qemu-manager/releases/download/v0.2.5/qemu-10.2.2-darwin-arm64.zip"
+          shasum -a 256 qemu-10.2.2-darwin-arm64.zip > qemu-10.2.2-darwin-arm64.zip.sha256
+          ls -lh qemu-10.2.2-darwin-arm64.zip
+      - name: Assemble macOS arm64 bundle with QEMU
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          OUT=stage/qemu-manager-darwin-arm64
+          mkdir -p "$OUT"
+          cp stage/bin/qemu-manager-darwin-arm64 "$OUT/qemu-manager"
+          codesign --force --sign - --identifier com.qemumanager.app "$OUT/qemu-manager"
+          unzip -q qemu-10.2.2-darwin-arm64.zip -d "$OUT"
+          find "$OUT" -name '._*' -delete
+          cp start.sh "$OUT/start.sh"
+          cp README.md "$OUT/README.md"
+          cp 部署说明.txt "$OUT/部署说明.txt"
+          cp scripts/enable-bridged-network.sh "$OUT/enable-bridged-network.sh"
+          chmod +x "$OUT/start.sh" "$OUT/enable-bridged-network.sh" "$OUT/qemu-manager"
+          chmod +x "$OUT/qemu/bin/"*
+          test -x "$OUT/qemu/bin/qemu-system-aarch64"
+          test -f "$OUT/qemu/bin/qemu-img"
+          tar -C stage -czf "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" qemu-manager-darwin-arm64
+          shasum -a 256 "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" \
+            > "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz.sha256"
+          ls -l "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" \
+            "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz.sha256"
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-manager-macos
+          path: |
+            qemu-manager-*.tar.gz
+            qemu-manager-*.tar.gz.sha256
+            qemu-10.2.2-darwin-arm64.zip
+            qemu-10.2.2-darwin-arm64.zip.sha256
+      - name: Attach to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          gh release upload "$TAG" \
+            "qemu-manager-${VERSION}-macos-universal.tar.gz" \
+            "qemu-manager-${VERSION}-macos-universal.tar.gz.sha256" \
+            "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" \
+            "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz.sha256" \
+            "qemu-10.2.2-darwin-arm64.zip" \
+            "qemu-10.2.2-darwin-arm64.zip.sha256" \
+            --clobber

@@ -110,8 +110,7 @@ func WriteStartHeader(logPath, vmID string, argv []string) error {
 	if _, err := f.WriteString(header); err != nil {
 		return fmt.Errorf("write qemu log header: %w", err)
 	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync qemu log header: %w", err)
-	}
+	// No fsync: the header is diagnostic text on the VM start critical path and
+	// does not need crash durability.
 	return nil
 }

@@ -131,11 +131,11 @@ type Controller interface {
 
 // VNC client lists feed the 2 s list poll. The query gets a much shorter
 // deadline than qmpDefaultTimeout so one wedged QEMU cannot stall the list, and
-// the answer is reused for one poll period so every browser tab polling in the
-// same cycle does not hit QMP again.
+// the answer is cached slightly longer than one poll period (5 s) so multiple
+// browser tabs and consecutive poll cycles reuse the same snapshot.
 const (
 	vncCountQueryTimeout = 300 * time.Millisecond
-	vncCountCacheTTL     = 2 * time.Second
+	vncCountCacheTTL     = 5 * time.Second
 )
 
 // vncClientCacheEntry memoises one VNC client list. known=false entries are
@@ -173,6 +173,10 @@ type Manager struct {
 	// request path.
 	guestMu  sync.Mutex
 	guestIPs map[string]guestIPsEntry
+	// guestIPsKick wakes guestIPsLoop for an immediate refresh after a VM
+	// starts. Buffered size one coalesces kicks; the loop stays the single
+	// writer of guestIPs so Start never races with a refresh in flight.
+	guestIPsKick chan struct{}
 
 	// userNetMu guards the user-network fallback bookkeeping only: firstSeen
 	// records when a VM was first observed running (the 90 s probing window
@@ -249,6 +253,8 @@ func NewManager(cfg config.Config, st *store.Store) *Manager {
 		vncGen:    make(map[string]uint64),
 		guestIPs:  make(map[string]guestIPsEntry),
 		agents:    make(map[string]*GuestAgent),
+
+		guestIPsKick: make(chan struct{}, 1),
 
 		userNetFirstSeen:    make(map[string]time.Time),
 		userNetLastSSHProbe: make(map[string]time.Time),
@@ -509,9 +515,20 @@ func (m *Manager) guestIPsLoop(quit <-chan struct{}) {
 		select {
 		case <-quit:
 			return
+		case <-m.guestIPsKick:
+			m.refreshGuestIPs()
 		case <-ticker.C:
 			m.refreshGuestIPs()
 		}
+	}
+}
+
+// kickGuestIPs asks guestIPsLoop to refresh right away without blocking the
+// caller; repeated kicks coalesce into one pending refresh.
+func (m *Manager) kickGuestIPs() {
+	select {
+	case m.guestIPsKick <- struct{}{}:
+	default:
 	}
 }
 
@@ -1278,8 +1295,9 @@ func (m *Manager) startLocked(ctx context.Context, vm *store.VM) error {
 	m.closeGuestAgent(vm.ID)
 	m.clearGuestIPState(vm.ID)
 
-	select {
-	case ex := <-proc.WaitCh:
+	client, exited, err := m.waitForQMP(ctx, proc, plan.QMPPath)
+	if exited != nil {
+		ex := *exited
 		// A signal death (Code == -1) on macOS is almost always the kernel's
 		// TASK_EXC_GUARD_VM_FATAL guard around HVF's hv_vm_unmap, which QEMU
 		// 11.x triggers unconditionally. Surface the signal and the two useful
@@ -1297,17 +1315,14 @@ func (m *Manager) startLocked(ctx context.Context, vm *store.VM) error {
 		m.setErrorState(vm.ID, detail)
 		cleanupRuntimeFiles(m.cfg, vm.ID)
 		return startErr.WithDetail("log_tail", tailFile(plan.LogPath, 30))
-	case <-time.After(300 * time.Millisecond):
-	case <-ctx.Done():
-		m.killPID(proc.PID)
-		m.setErrorState(vm.ID, "启动被取消")
-		cleanupRuntimeFiles(m.cfg, vm.ID)
-		return qmerr.Wrap("qemu_start_failed", 500, "启动被取消", ctx.Err())
 	}
-
-	client, err := m.waitForQMP(ctx, plan.QMPPath, proc.PID)
 	if err != nil {
 		m.killPID(proc.PID)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			m.setErrorState(vm.ID, "启动被取消")
+			cleanupRuntimeFiles(m.cfg, vm.ID)
+			return qmerr.Wrap("qemu_start_failed", 500, "启动被取消", err)
+		}
 		m.setErrorState(vm.ID, qmerr.From(err).Message)
 		cleanupRuntimeFiles(m.cfg, vm.ID)
 		return qmerr.New("qemu_start_failed", 500, "QMP 未就绪："+qmerr.From(err).Message).
@@ -1352,30 +1367,89 @@ func (m *Manager) startLocked(ctx context.Context, vm *store.VM) error {
 	m.qmps[vm.ID] = client
 	m.mu.Unlock()
 	m.occupancy.Invalidate()
+	// Refresh guest IPs right after start instead of waiting up to one 5 s
+	// cycle; the loop performs the refresh so no concurrent writer races here.
+	m.kickGuestIPs()
 	return nil
 }
 
-func (m *Manager) waitForQMP(ctx context.Context, socketPath string, pid int) (*Client, error) {
+// QMP readiness polling starts immediately after Spawn: the first dial runs
+// without the old fixed 300 ms wait, and failed attempts back off from 10 ms to
+// 25 ms. The StartupTimeout deadline, process-exit detection and context
+// cancellation semantics are unchanged.
+const (
+	qmpPollInitialBackoff = 10 * time.Millisecond
+	qmpPollMaxBackoff     = 25 * time.Millisecond
+)
+
+// exitResult turns a WaitCh receive into an Exit. A closed channel without a
+// value (ok=false) still means the process exited, but its exit code is
+// unknown: report -1 rather than reading the zero value, which would look
+// like a clean exit.
+func exitResult(ex Exit, ok bool) *Exit {
+	if !ok {
+		return &Exit{Code: -1, Err: errors.New("进程已退出，退出码未知")}
+	}
+	return &ex
+}
+
+// waitForQMP returns the QMP client, or the child's Exit if it died while
+// waiting, or the last dial/context/timeout error.
+func (m *Manager) waitForQMP(ctx context.Context, proc *Process, socketPath string) (*Client, *Exit, error) {
 	deadline := time.Now().Add(m.cfg.StartupTimeout)
+	backoff := qmpPollInitialBackoff
 	var lastErr error
 	for {
+		select {
+		case ex, ok := <-proc.WaitCh:
+			return nil, exitResult(ex, ok), nil
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		client, err := Dial(dialCtx, socketPath, 2*time.Second)
 		cancel()
 		if err == nil {
-			return client, nil
+			return client, nil, nil
 		}
 		lastErr = err
-		if !processAlive(pid) {
-			return nil, fmt.Errorf("QEMU 已退出：%w", lastErr)
+		select {
+		case ex, ok := <-proc.WaitCh:
+			return nil, exitResult(ex, ok), nil
+		default:
+		}
+		if !processAlive(proc.PID) {
+			select {
+			case ex, ok := <-proc.WaitCh:
+				return nil, exitResult(ex, ok), nil
+			case <-time.After(100 * time.Millisecond):
+			}
+			return nil, nil, fmt.Errorf("QEMU 已退出：%w", lastErr)
 		}
 		if time.Now().After(deadline) {
-			return nil, lastErr
+			// Distinguish caller cancellation from "QMP never became ready":
+			// a failed Dial attempt may wrap dialCtx's DeadlineExceeded, which
+			// must not be mistaken for a cancelled start.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
+			return nil, nil, qmerr.New("qmp_unavailable", 500,
+				fmt.Sprintf("等待 QMP 就绪超时（%s）：%v", m.cfg.StartupTimeout, lastErr))
 		}
 		select {
+		case ex, ok := <-proc.WaitCh:
+			return nil, exitResult(ex, ok), nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+			return nil, nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < qmpPollMaxBackoff {
+			backoff *= 2
+			if backoff > qmpPollMaxBackoff {
+				backoff = qmpPollMaxBackoff
+			}
 		}
 	}
 }
