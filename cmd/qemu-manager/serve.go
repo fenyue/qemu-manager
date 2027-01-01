@@ -212,17 +212,29 @@ func ensureManagedQEMU(ctx context.Context, cfg *config.Config, logger *slog.Log
 	}
 	bin := filepath.Join(managed, "bin", hostQEMUFileName())
 	img := filepath.Join(managed, "bin", "qemu-img")
-	installedVersion := ""
+	versionLine := ""
+	mismatchVersion := ""
+	versionChecked := false
 	needInstall := !regularFile(bin) || !regularFile(img)
 	if !needInstall {
 		// A copied release bundle may contain an older/Homebrew QEMU. Trusting
 		// it by existence alone is how 11.x (the HVF guard crash) sneaks back
 		// in; the managed tree must stay on the pinned version.
-		installedVersion = qemuVersionLine(bin)
-		if !strings.Contains(installedVersion, qemudist.Version) {
+		versionChecked = true
+		v, err := qemuVersionLine(bin)
+		switch {
+		case err != nil:
+			// A failed probe is not proof of a wrong version. Treating it as a
+			// mismatch made the offline bundle try to download QEMU again (for
+			// example on a slow cold disk or during macOS binary validation).
+			logger.Warn("无法确认管理器自带 QEMU 版本，继续使用现有文件", "bin", bin, "err", err)
+		case qemuVersionMismatch(v, err):
 			logger.Warn("管理器自带 QEMU 版本不是固定的 "+qemudist.Version+"，重新安装",
-				"bin", bin, "version", installedVersion)
+				"bin", bin, "version", v)
+			mismatchVersion = v
 			needInstall = true
+		default:
+			versionLine = v
 		}
 	}
 	if needInstall {
@@ -233,12 +245,13 @@ func ensureManagedQEMU(ctx context.Context, cfg *config.Config, logger *slog.Log
 		defer cancel()
 		if err := installQEMUAuto(dlCtx, managed, stdout); err != nil {
 			logger.Warn("管理器自带 QEMU 自动安装失败，继续使用现有 QEMU", "err", err)
-			if installedVersion != "" {
+			if mismatchVersion != "" {
 				logger.Warn("现有自带 QEMU 版本与固定版本不符，客户机可能启动即被杀",
-					"version", installedVersion)
+					"version", mismatchVersion)
 			}
 			return
 		}
+		versionChecked = false
 	}
 	cfg.QEMUBin = bin
 	// A user who only pinned qemu_img keeps that choice: the managed qemu-bin
@@ -246,9 +259,18 @@ func ensureManagedQEMU(ctx context.Context, cfg *config.Config, logger *slog.Log
 	if !cfg.QEMUImgExplicit {
 		cfg.QEMUImg = filepath.Join(managed, "bin", "qemu-img")
 	}
-	version := qemuVersionLine(bin)
-	logger.Info("using managed QEMU", "bin", bin, "version", version)
-	fmt.Fprintf(stdout, "使用管理器自带 QEMU：%s（%s）\n", bin, version)
+	if !versionChecked {
+		if v, err := qemuVersionLine(bin); err != nil {
+			logger.Warn("无法确认管理器自带 QEMU 版本", "bin", bin, "err", err)
+		} else {
+			versionLine = v
+		}
+	}
+	if versionLine == "" {
+		versionLine = "版本未知"
+	}
+	logger.Info("using managed QEMU", "bin", bin, "version", versionLine)
+	fmt.Fprintf(stdout, "使用管理器自带 QEMU：%s（%s）\n", bin, versionLine)
 }
 
 // pathInside reports whether path is dir or lives under it.
@@ -268,17 +290,45 @@ func regularFile(path string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
+// qemuVersionProbeTimeout is deliberately generous: the first execution of a
+// just-extracted qemu/ tree on a slow external disk (or one going through
+// macOS signature validation) can exceed several seconds. ensureManagedQEMU
+// treats a probe error as "unknown" and keeps the bundled files instead of
+// triggering a network reinstall.
+const qemuVersionProbeTimeout = 15 * time.Second
+
+// qemuVersionMismatch reports whether a successful probe found a version other
+// than the pinned release. A failed probe (err != nil) is not a mismatch: the
+// caller must keep the existing bundled files and avoid a network reinstall.
+func qemuVersionMismatch(version string, probeErr error) bool {
+	return probeErr == nil && !strings.Contains(version, qemudist.Version)
+}
+
 // qemuVersionLine is the first line of `qemu-system-<arch> --version`, used for
-// the startup log. A broken binary must not stop the manager, so errors become
-// a readable placeholder.
-func qemuVersionLine(bin string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// the startup log. A broken binary must not stop the manager, so callers turn
+// errors into a readable placeholder; the error stays available for logs.
+func qemuVersionLine(bin string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), qemuVersionProbeTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	out, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
 	if err != nil {
-		return "版本未知"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("探测超时（%s）", qemuVersionProbeTimeout)
+		}
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		if msg != "" {
+			return "", fmt.Errorf("%w: %s", err, msg)
+		}
+		return "", err
 	}
-	return strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	line := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	if line == "" {
+		return "", errors.New("qemu --version 输出为空")
+	}
+	return line, nil
 }
 
 func printServeUsage(w io.Writer) {

@@ -54,16 +54,20 @@ func platformDefaults() (Config, error) {
 	switch runtime.GOOS {
 	case "darwin":
 		cfg.StateDir = filepath.Join(home, "Library", "Application Support", "QemuManager")
-		cfg.VMsDir = "/Volumes/data/qemu-manager/vms"
+		// Data directories must stay under the user's home: earlier defaults
+		// pointed at the developer's /Volumes/data paths, which fail on a
+		// normal Mac when the package has no config.json.
+		cfg.VMsDir = filepath.Join(home, "QemuManager", "vms")
 		// UTMRoot 给一个不探测的直装版默认路径；Load 在确认用户未显式配置
 		// utm_root 后才做默认目录探测（探测会读 App Store 版 UTM 的容器目录
 		// ~/Library/Containers/com.utmapp.UTM，每次启动触发 macOS「访问其他
-		// App 的数据」授权弹窗）。
+		// App 的数据」授权弹窗）。UTMRoot is overridden below when Load probes
+		// the platform UTM locations.
 		cfg.UTMRoot = filepath.Join(home, "Virtual Machines.localized")
 		cfg.ISODirs = []string{
-			"/Volumes/data/isos",
-			"/Volumes/data/utm",
 			filepath.Join(home, "Downloads"),
+			filepath.Join(home, "isos"),
+			filepath.Join(home, "QemuManager", "isos"),
 		}
 		cfg.QEMUBin = resolveExecutable(qemuName, base,
 			[]string{"/opt/homebrew/bin", "/usr/local/bin"})
@@ -145,11 +149,29 @@ func HostAccel() string {
 	case "windows":
 		return "whpx"
 	default:
-		if st, err := os.Stat("/dev/kvm"); err == nil && !st.IsDir() {
+		if fileUsable("/dev/kvm") {
 			return "kvm"
 		}
 		return "tcg"
 	}
+}
+
+// fileUsable reports whether path can be opened read-write. Checking only
+// stat is not enough for /dev/kvm: it is typically root:kvm 0660, so a
+// container that mounted the device without joining the host kvm group can
+// see it but not open it. Falling back to tcg is better than creating a VM
+// with accel=kvm that QEMU then fails to start.
+func fileUsable(path string) bool {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	// A close failure means the probe did not complete cleanly; treat the
+	// device as unusable rather than claiming kvm just because open worked.
+	if err := f.Close(); err != nil {
+		return false
+	}
+	return true
 }
 
 // HostMachine is the default -machine type for the host architecture.

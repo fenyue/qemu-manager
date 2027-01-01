@@ -1,160 +1,378 @@
 QEMU Manager 部署说明
 =====================
 
-更新日期：2026-12-31
-适用版本：v0.2.5 及以后
+更新日期：2027-01-01
+适用版本：v0.2.9 及以后
 
-本文覆盖两种部署方式：Docker 容器部署（推荐，多架构）与 Linux 二进制便携包部署。
-macOS 的 LaunchAgent 安装见 README.md 第 3 章；全部细节以 README.md 为准。
+本说明覆盖三种常用部署方式：Docker 容器（Linux 服务器推荐）、Linux 便携包、
+macOS 便携包。每种方式都给出可直接复制的启动步骤、首次密码、数据目录、
+升级方法和常见问题。界面操作、安全模型和开发说明见包内 README.md。
+
+快速选择
+--------
+
+- 有 Docker 的 Linux 机器：用 Docker 部署，宿主机不用装 QEMU。
+- 没有 Docker 的 Linux 机器：用 Linux 便携包，宿主机需自行安装 QEMU。
+- macOS 桌面：用 macOS 便携包。Apple Silicon 推荐下载带 QEMU 的离线包；
+  Intel Mac 下载通用包（首次启动自动下载 QEMU 10.2.2，需要联网；自动下载的
+  固定包支持 Apple Silicon 的 macOS 14/15/26 和 Intel 的 macOS 14 及以上，
+  其他版本见第三节说明）。
+- 三种方式默认都提供网页管理界面（纯 HTTP），默认账号 admin，默认端口
+  8787；下面示例的宿主端口 38787 可换成任意未占用端口。首次登录后请改密。
 
 
-一、Docker 部署（推荐）
-----------------------
+一、Docker 部署（Linux 推荐）
+-----------------------------
 
-1. 镜像
+1. 镜像与支持架构
 
    ghcr.io/fenyue/qemu-manager:latest
 
-   多架构：linux/amd64、linux/arm64、linux/arm/v7（推 v* 标签时由
-   .github/workflows/docker.yml 自动构建推送；也可手动 dispatch）。
-   镜像内已含 Debian bookworm 的 QEMU（qemu-system-x86、qemu-system-arm、
-   qemu-utils）、iputils-ping 与对应架构 UEFI 固件，宿主机无需另装 QEMU。
+   每次发版同时推送三个标签：具体版本号（如 0.2.9）、主次版本（如 0.2）
+   和 latest。生产环境想固定版本时把示例里的 latest 换成具体版本号即可。
+   （手动在分支上 workflow_dispatch 只会推送 dev 标签，不会覆盖 latest。）
+
+   多架构：linux/amd64、linux/arm64、linux/arm/v7。
+   镜像内已装 Debian 12（bookworm）的 QEMU（7.2，含 qemu-system-x86、
+   qemu-system-arm、qemu-utils）、iputils-ping 与对应架构的 UEFI 固件
+   （amd64=OVMF，arm64=AAVMF，arm/v7=AAVMF32），宿主机不用另装 QEMU。
+   容器内不含 9000 机型 profiles 与内核。需要 9000 机型时，可把准备好的
+   drivers/ 目录（含 profiles/ 和四个内核/initrd 文件，见 drivers/README.md）
+   只读挂载到容器 /app/drivers：在启动命令加
+   -v "$PWD/drivers:/app/drivers:ro"；或设置 QM_DRIVERS_DIR=/data/drivers
+   并把目录挂到 /data/drivers。也可改用二进制便携包。
 
 2. 方式一：docker run
 
        mkdir -p data/state data/vms data/isos data/utm
-       sudo chown -R 1000:1000 data      # 容器以 uid 1000 运行
-       docker run -d --name qemu-manager \
+       sudo chown -R 1000:1000 data      # 容器以 uid 1000 运行，目录必须可写
+
+       docker run -d --name qemu-manager --restart unless-stopped \
          -p 38787:8787 \
          -v "$PWD/data/state:/data/state" \
          -v "$PWD/data/vms:/data/vms" \
          -v "$PWD/data/isos:/data/isos" \
          -v "$PWD/data/utm:/data/utm" \
-         -e QM_PASSWORD='建议至少8位的密码' \
+         -e QM_PASSWORD='换成你自己的登录密码' \
          ghcr.io/fenyue/qemu-manager:latest
 
-   浏览器访问 http://<宿主IP>:38787 。
+   浏览器打开 http://<宿主IP>:38787 （本机可打开 http://127.0.0.1:38787），
+   账号 admin，密码就是 QM_PASSWORD 的值。
+
+   Linux 宿主机有 /dev/kvm 时可启用硬件加速（虚拟机快很多）。容器进程是
+   uid 1000，必须同时加入宿主的 kvm 组，否则打不开 /dev/kvm。把上面的
+   docker run 命令换成下面这份（先查好 KVM 组号）：
+
+       KVM_GID="$(getent group kvm | cut -d: -f3)"   # 常见是 108
+       docker run -d --name qemu-manager --restart unless-stopped \
+         -p 38787:8787 \
+         -v "$PWD/data/state:/data/state" \
+         -v "$PWD/data/vms:/data/vms" \
+         -v "$PWD/data/isos:/data/isos" \
+         -v "$PWD/data/utm:/data/utm" \
+         --device /dev/kvm --group-add "$KVM_GID" \
+         -e QM_PASSWORD='换成你自己的登录密码' \
+         ghcr.io/fenyue/qemu-manager:latest
+
+   不挂 /dev/kvm 或打不开设备（权限不足）时，新建虚拟机会自动使用 tcg
+   软件模拟（慢但可用）；已有虚拟机若加速器写的是 kvm，仍需设备可用。
+   已创建好的虚拟机加速器可在详情页设置里查看。
+   macOS/Windows 上跑 Docker 没有 KVM，只能是 tcg。
 
 3. 方式二：docker compose
 
-   仓库根 docker-compose.yml 即示例，先建目录并改属主，然后：
+   仓库根目录的 docker-compose.yml 就是示例；如果单独部署，可保存下面
+   内容为 docker-compose.yml：
 
+       services:
+         qemu-manager:
+           image: ghcr.io/fenyue/qemu-manager:latest
+           container_name: qemu-manager
+           ports:
+             - "38787:8787"
+           volumes:
+             - ./data/state:/data/state
+             - ./data/vms:/data/vms
+             - ./data/isos:/data/isos
+             - ./data/utm:/data/utm
+           # Linux 有 KVM 时取消下面四行注释，并把 108 换成 getent group kvm 的 GID
+           # devices:
+           #   - /dev/kvm:/dev/kvm
+           # group_add:
+           #   - "108"
+           environment:
+             QM_PASSWORD: "换成你自己的登录密码"
+           restart: unless-stopped
+
+   然后：
+
+       mkdir -p data/state data/vms data/isos data/utm
+       sudo chown -R 1000:1000 data
        docker compose up -d
 
-   compose 文件内注释提供了：本地构建（build: .）、/dev/kvm 挂载、
-   host 网络、QM_PASSWORD 环境变量的开启方法。
+4. 数据卷与备份
 
-4. 数据卷清单（bind 挂载，属主需为 uid 1000）
-
-   /data/state  config.json、token、登录密码文件、VM 状态
+   /data/state  config.json、登录密码、token、VM 列表、设置（含 SSH 凭据）
    /data/vms    VM 目录与磁盘镜像
    /data/isos   ISO 镜像
    /data/utm    UTM 导入根（.utm 包的扫描/导入目录）
 
-5. 首次配置与登录
+   备份或迁移时把整个 data/ 一起带走。设置页保存的 SSH 密码/私钥用
+   AES-256-GCM 加密存放在 /data/state/settings.json，密钥是同目录的
+   /data/state/settings.key（0600）：两者必须同时备份，缺了 key 旧凭据
+   就解不开（会当成没配置过）。data/state 里还有登录密码和令牌，不要外传。
 
-   - 首次启动 entrypoint 自动生成 /data/state/config.json：
-     listen 0.0.0.0:8787、目录为容器内绝对路径、auto_install_qemu=false、
-     固件路径按镜像内实际文件写入；文件已存在则不覆盖，可挂入自己的配置。
-     唯一例外：已存在 config.json 里固件 code/vars 指向的文件在本镜像
-     不存在时（换架构复用同一数据卷），entrypoint 会探测当前镜像的实际
-     固件路径并原地改写这两个字段，其余字段不动。
-   - 首次登录账号默认 admin。推荐用环境变量 QM_PASSWORD 初始化密码；
-     不设则在 /data/state/initial-password.txt 写入默认凭据（0600），
-     首次登录后立即改密并删除该文件。
+5. 首次登录与密码
 
-6. KVM 硬件加速
+   - 默认账号固定为 admin。
+   - 用 QM_PASSWORD 环境变量指定初始密码最省事；只在第一次初始化
+     （/data/state/auth.json 不存在）时生效。
+   - 没设 QM_PASSWORD 时，容器首次启动会在
+     /data/state/initial-password.txt 写入默认账号和密码（0600）；
+     在宿主机执行 cat data/state/initial-password.txt 查看，登录后请立即
+     改密并删掉这个文件。
+   - 网页登录后可在「设置 → 登录密码」修改；改密后旧登录全部失效。
 
-   Linux 宿主机有 /dev/kvm 时挂载（compose 里取消注释 devices 段或
-   docker run 加 --device /dev/kvm）即可启用 kvm 加速；没有时服务自动
-   退回 tcg 软件模拟（慢但可用）。macOS/Windows 宿主没有 KVM，始终 tcg。
+6. 端口与网络
 
-7. host 网络
+   - 默认端口映射只需一个 38787→8787：网页、API、noVNC 网页控制台都走它。
+     客户机自己的 VNC/SSH 端口留在容器网络内，用网页控制台看画面即可；
+     需要从宿主机直接 SSH 客户机（hostfwd 端口）时，Linux 宿主可改用
+     host 网络（见下条），或在可信局域网内按需只映射需要的 SSH 端口；
+     不要把 2200-2299 暴露到公网。
+   - 绝对不要把 5910-5999（VNC，无密码）、4400-4499（串口）映射到公网。
+   - host 网络（仅建议 Linux 宿主）：compose 加 network_mode: host；
+     ports 段失效，服务直接监听宿主 0.0.0.0:8787，客户机 hostfwd 端口也
+     直接落在宿主网络上；服务当前运行在容器里，主机地址可直接用 127.0.0.1。
+   - 8787 是纯 HTTP：只暴露在可信局域网；需要公网访问时请在前置反向代理
+     上终止 HTTPS 并限制来源。
 
-   compose 里 network_mode: host（注释模板）可跳过端口映射，服务直接
-   监听宿主 0.0.0.0:8787。设置页提供 SSH 主机列表（多台客户机的 IP 与
-   凭据），不再提供网段扫描配置；桥接客户机 IP 优先由 qemu-guest-agent
-   上报，未装 agent 时由宿主 ARP 表按 MAC 解析。NAT 客户机（10.0.2.x
-   虚拟网段）不进宿主 ARP 表，改由 QEMU 用户网络侧探测。
+7. 安全边界（务必阅读）
 
-8. 安全边界（务必阅读）
-
-   - 容器内删除 VM 功能不可用，属预期行为：删除要求「TCP 回环来源 +
-     Host 为 localhost + 本机管理口令」双重门，容器场景来源不是回环，
-     一律 403 delete_forbidden，没有豁免开关。需要删除时在宿主机用
-     二进制部署的管理面操作。
-   - 禁止把 5910-5999（VNC）、2200-2299（SSH）、4400-4499（串口）映射
-     到公网：VNC 无密码，外部访问必须且只经 8787 的 noVNC（有登录会话）。
+   - 容器内删除 VM：默认端口映射下来源不是回环地址，DELETE 请求一律返回
+     403 delete_forbidden，属安全设计、没有豁免开关。需要删除时，在宿主机
+     按下面步骤操作（数据卷不变）：
+       1) 停掉旧容器：docker rm -f qemu-manager
+       2) 用 host 网络启动（Linux 宿主）：
+          docker run -d --name qemu-manager --network host \
+            --restart unless-stopped \
+            -v "$PWD/data/state:/data/state" \
+            -v "$PWD/data/vms:/data/vms" \
+            -v "$PWD/data/isos:/data/isos" \
+            -v "$PWD/data/utm:/data/utm" \
+            ghcr.io/fenyue/qemu-manager:latest
+       3) 取本机管理口令：
+          docker exec qemu-manager /app/qemu-manager local-token --data /data/state
+       4) 在宿主机浏览器打开 http://127.0.0.1:8787，登录后在删除弹窗输入该口令。
+     删完可用原来的端口映射参数重新启动容器。只有从宿主机本机用 127.0.0.1
+     访问并带该口令时才按回环规则放行（详见 README 第 9 节）。
    - 设置页的「测试连接」（SSH 凭据校验）当前不校验主机密钥（实现用
-     ssh.InsecureIgnoreHostKey，防不了中间人）：建议仅在可信局域网使用；
-     后续可加 known_hosts 校验。
-   - SSH 凭据加密边界：SSH 主机的密码/私钥/口令以 AES-256-GCM 加密存
-     于 /data/state/settings.json（0600），密钥为同目录同卷的
-     /data/state/settings.key（32 字节随机，0600）。这是静态存储保护
-     （防明文落盘与备份泄漏）：备份或迁移 Docker 卷时两者必须同时带走，
-     缺 key 时旧密文无法解密（按未配置凭据处理）；不防同一系统用户下的
-     进程读取。
-   - 8787 是纯 HTTP，只暴露在可信局域网；公网加密请前置反向代理。
+     ssh.InsecureIgnoreHostKey，防不了中间人）：建议只在可信局域网使用。
+   - 宿主目录若由 root 创建，务必按上面的 chown 改属主，否则容器写配置/
+     虚拟机磁盘会报权限错。
 
-9. 架构与固件差异
+8. 架构与固件差异
 
    linux/amd64   OVMF   /usr/share/OVMF/OVMF_CODE_4M.fd（x86 客户机 UEFI）
    linux/arm64   AAVMF  /usr/share/AAVMF/AAVMF_CODE.fd（ARM64 客户机 UEFI）
    linux/arm/v7  AAVMF32 /usr/share/AAVMF/AAVMF32_CODE.fd（来自 qemu-efi-arm）
 
    每个镜像只带本架构客户机固件：arm 镜像里 x86 客户机仅 BIOS 启动可用
-   （未装 ovmf）。arm/v7 固件不受限（qemu-efi-arm 为 Debian arch:all 包）。
+   （未装 ovmf）。arm/v7 的 qemu-efi-arm 是 Debian arch:all 包，固件不受限。
+   换架构复用同一个 data/ 卷时，entrypoint 会自动把 config.json 里失效的
+   固件路径改成本镜像的路径，其余配置不动。
+
+9. Docker 常见问题
+
+   - 启动报权限错：检查 data/ 属主是 1000:1000（sudo chown -R 1000:1000 data）。
+   - 网页打不开：docker ps 看容器是否 Up；docker logs qemu-manager 看日志
+     （compose 项目也可 docker compose logs qemu-manager）；
+     确认防火墙放行 38787；curl -I http://127.0.0.1:38787/login 应返回 200。
+   - KVM 不生效：详情页新建的虚拟机加速器显示 tcg 时，检查是否传了
+     --device /dev/kvm 和正确的 --group-add（容器的 qm 用户需在宿主 kvm 组）。
+   - 拉镜像慢：给 Docker 配代理，或先在有代理的机器 docker pull 后
+     docker save 拷过去，再 docker load。
+   - 升级：docker compose pull && docker compose up -d（或 docker pull 后
+     用原参数重建容器）；数据都在挂载目录里，不受影响。
 
 
-二、Linux 二进制便携包部署
---------------------------
+二、Linux 便携包部署
+--------------------
 
-1. 从 GitHub Release 下载 qemu-manager-<版本>-linux-<amd64|arm64>.tar.gz
-   并校验 sha256。
+1. 下载与校验
 
-2. 解压后目录内含：qemu-manager（静态编译单文件）、config.json（示例）、
-   config.example.json、start.sh、README.md、drivers/（9000 机型内核与
-   profiles）。宿主机需自行安装 QEMU（debian/ubuntu：qemu-system-x86
-   qemu-system-arm qemu-utils）。
+   从 GitHub Release 下载 qemu-manager-<版本>-linux-<amd64|arm64>.tar.gz
+   和同名 .sha256 文件，校验：
 
-3. 按需编辑 config.json（listen/state_dir/vms_dir/iso_dirs 等，路径须为
-   绝对路径），然后：
+       sha256sum -c qemu-manager-<版本>-linux-amd64.tar.gz.sha256
+       # 或（没有 sha256sum 的系统）：
+       shasum -a 256 -c qemu-manager-<版本>-linux-amd64.tar.gz.sha256
 
-       ./start.sh                 # 前台；或
+2. 解压后的 qemu-manager/ 目录
+
+   qemu-manager                 静态编译单文件程序
+   start.sh                     启动脚本（自动带上 config.json）
+   config.json                  当前配置（默认监听 127.0.0.1:8787）
+   config.example.json          配置示例
+   README.md、部署说明.txt       文档
+   drivers/                     9000 机型 profile 与说明（内核/initrd 较大且
+                                受许可限制，不随公共包分发，见 drivers/README.md）
+
+3. 宿主机安装 QEMU（Debian/Ubuntu）：
+
+       sudo apt-get update
+       sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-utils
+
+   不装 QEMU 时服务能启动、能看页面，但无法启动虚拟机。
+
+4. 启动：
+
+       cd qemu-manager
+       ./start.sh                        # 默认 http://127.0.0.1:8787
+       ./start.sh --listen 0.0.0.0:8787  # 局域网访问
+       # 也可直接调用：
        ./qemu-manager serve --config config.json --listen 0.0.0.0:8787
 
-4. 首次登录与密码：同上文 Docker 第 5 条（默认凭据文件/或 QM_PASSWORD
-   环境变量），改密用：
+   config.json 用相对路径把数据放在解压目录的 data/ 下（首次运行自动创建）。
+   放到可写目录后再启动；临时覆盖参数会追加在 serve 后面。
 
-       printf '新密码\n' | ./qemu-manager set-password --data <state 目录>
+5. 首次登录与密码
 
-5. 局域网访问注意：与 Docker 相同，二进制部署在本机回环访问可删 VM，
-   非回环（局域网 IP）访问的删除同样受回环门限制；5910-5999/2200-2299
-   同样禁止对公网开放。
+   首次启动写入 data/state/initial-password.txt（0600），默认账号 admin；
+   也可以启动前设置 QM_PASSWORD='你的密码' 初始化。改密（执行后需重启服务
+   才生效，网页「设置 → 登录密码」则立即生效）：
+
+       printf '新密码\n' | ./qemu-manager set-password --data "$PWD/data/state"
+
+6. 升级与停止
+
+   Ctrl-C 停止服务（不会停止已启动的虚拟机）。升级：停掉旧进程，解压新包到
+   新目录，把旧目录的 data/ 整个拷过去，再启动。如果旧 config.json 改过监听
+   地址、端口、qemu_bin 等，把旧 config.json 一并拷到新包目录；新包自带的
+   config.json 是默认值，不会自动合并旧设置。
+
+7. Linux 注意事项
+
+   - Linux 通常没有 plutil，直接扫描/导入 UTM 的 .utm 包可能失败；请在网页
+     新建虚拟机（或导入含 vm.json 的便携 VM 目录）。
+   - 9000 机型（9000C/9000X）：发行包只带 drivers/profiles、SHA256SUMS 与
+     drivers/README.md，要把四个内核/initrd 文件按 drivers/README.md 的路径
+     放好才会显示可用。
+   - 局域网/公网访问限制同 Docker：只开放 8787；不要把 5910-5999（VNC 无
+     密码）、2200-2299、4400-4499 映射到公网。
+   - 删除虚拟机只允许从本机 127.0.0.1 访问并用本机管理口令
+     （./qemu-manager local-token --data "$PWD/data/state"）。
 
 
-三、发布自动化
+三、macOS 便携包部署
+--------------------
+
+1. 两种包怎么选
+
+   qemu-manager-<版本>-macos-universal.tar.gz
+     Apple Silicon 与 Intel 通用（arm64 + x86_64）；不含 QEMU。首次运行
+     serve 会自动下载固定版本 QEMU 10.2.2（约 100MB，需要联网；下载期间
+     网页服务尚未监听，等几分钟）。自动下载只支持 Apple Silicon 的
+     macOS 14/15/26 和 Intel 的 macOS 14 及以上；其他 macOS 版本请自行安装
+     QEMU 并在 config.json 指定 qemu_bin（或设 auto_install_qemu: false 用
+     系统 QEMU），Apple Silicon 也可直接用带 QEMU 的离线包。在支持的版本上
+     也可以先执行 ./qemu-manager install-qemu --auto 手动准备。
+
+   qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz
+     仅 Apple Silicon（arm64），内置 QEMU 10.2.2 离线目录，解压即用、
+     不需要联网或 Homebrew。
+
+2. 解压与启动
+
+       tar -xzf qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz
+       cd qemu-manager
+       ./start.sh                        # 默认 http://127.0.0.1:8787
+       ./start.sh --listen 0.0.0.0:8787  # 局域网访问
+
+   包内 config.json 把数据存在解压目录的 data/ 下（首次运行自动创建）；
+   解压到可写目录（如 ~/qemu-manager）。
+
+   从 v0.2.8 及更早的 macOS 包升级：旧包没有 config.json，状态目录默认
+   是 ~/Library/Application Support/QemuManager。停掉旧进程后，把旧状态
+   目录里的 auth.json、settings.json、settings.key、vms.json 等文件（有则
+   拷，run/ 日志不用拷）拷到新包的 data/state/。旧包导入的虚拟机记录保存
+   的是原磁盘绝对路径，通常可继续使用；新包新建的虚拟机会放进新包 data/vms/。
+   如果旧包自己放过 config.json 或改过 qemu_bin/iso_dirs，请把旧 config.json
+   一并拷到新包目录并核对路径。请保留新包的 config.json，不要删除它。
+
+3. 首次登录与密码
+
+   默认账号 admin。首次启动写入 data/state/initial-password.txt（0600）；
+   也可在启动前设 QM_PASSWORD='你的密码'。改密（执行后需重启服务才生效，
+   网页「设置 → 登录密码」则立即生效）：
+
+       printf '新密码\n' | ./qemu-manager set-password --data "$PWD/data/state"
+
+4. macOS 首次运行提示
+
+   - 从浏览器下载的包带隔离属性；若系统提示“无法验证开发者”或“已损坏”，
+     在解压目录执行 xattr -dr com.apple.quarantine . 后再运行。
+   - 首次启动 VM 或读取外置磁盘时，系统可能弹“允许访问可移除宗卷”的授权框，
+     请点“允许”（也可以在 系统设置 → 隐私与安全性 → 完全磁盘访问 里加入
+     这个 qemu-manager）。再替换二进制后可能重新询问一次。
+   - macOS 15+ 的本地网络隐私会限制 NAT 客户机访问局域网：start.sh 会自动
+     调用 setup-local-network 放行当前网段，可能需要管理员授权，且重启系统
+     后生效；不需要时用 QM_SKIP_LOCAL_NETWORK=1 ./start.sh 跳过。
+   - 桥接网络（可选）：./enable-bridged-network.sh en0 会通过 Homebrew 安装
+     socket_vmnet 并注册系统服务（需要 sudo）；只用默认 NAT 不需要。
+   - 9000 机型：包内 drivers/ 只带 profiles、SHA256SUMS 与说明，内核/initrd 按
+     drivers/README.md 放入后才可用。
+
+5. 升级与停止
+
+   Ctrl-C 停止服务（不会停止已启动的虚拟机）。升级：停掉旧进程，解压新包，
+   把旧目录 data/ 拷到新包目录，再启动。如果旧 config.json 改过监听地址、
+   端口、qemu_bin 等，把旧 config.json 一并拷到新包目录；新包自带的
+   config.json 是默认值，不会自动合并旧设置。
+
+6. macOS 常见问题
+
+   - 端口 8787 被占用：换端口启动，例如 ./start.sh --listen 127.0.0.1:8788，
+     或修改 config.json 的 listen。
+   - 首次启动卡在下载 QEMU：网络访问不了 ghcr.io，或当前 macOS 版本不在
+     自动下载支持范围（Apple Silicon 仅 macOS 14/15/26，Intel 仅 macOS 14
+     及以上）时，会告警并退回系统 QEMU。Apple Silicon 建议直接下载带 QEMU
+     的离线包；其他情况请自行安装 QEMU，在 config.json 写 qemu_bin（或设
+     auto_install_qemu: false / QM_AUTO_QEMU=false 用系统 QEMU）。
+   - 虚拟机启动约 10 秒后报 QMP 未就绪：多半是上面的“可移除宗卷”授权框
+     没有点允许，处理后重试。
+   - 更多排障见包内 README.md 第 3、10 节。
+
+
+四、发布自动化
 --------------
 
-推送 v* 标签（或在 Actions 里手动触发 workflow_dispatch 指定已有标签）后，
-GitHub Actions 自动完成全部发布，不再手工上传：
+推送 v* 标签（或在 GitHub Actions 里手动 workflow_dispatch 指定已有标签）后：
 
-- .github/workflows/release.yml：跑 gofmt/vet/test，创建对应 GitHub Release，
+- .github/workflows/release.yml 跑 gofmt/vet/test，创建对应 GitHub Release，
   在 ubuntu 上构建 Linux amd64/arm64 便携包，在 macos-latest 上构建 macOS
-  全资产（qemu-manager-<版本>-macos-universal.tar.gz、
-  qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz、
-  qemu-10.2.2-darwin-arm64.zip 及各自 .sha256），全部挂载到该 Release
-  （同名资产覆盖）与 workflow artifacts。
-- .github/workflows/docker.yml：自动构建并推送 ghcr.io/fenyue/qemu-manager
-  的 linux/amd64、linux/arm64、linux/arm/v7 三架构镜像（含 latest 标签）。
+  全资产（macos-universal、macos-arm64-with-qemu、qemu-10.2.2-darwin-arm64.zip
+  及各自 .sha256），共 10 个资产，全部自动挂到 Release。
+  各便携包目录结构统一为 qemu-manager/，含 start.sh、config.json、
+  config.example.json、README.md、部署说明.txt 与 drivers/（profiles）；
+  macOS 包还含 enable-bridged-network.sh，with-qemu 包额外含 qemu/。
+- .github/workflows/docker.yml 构建并推送 ghcr.io/fenyue/qemu-manager 的
+  linux/amd64、linux/arm64、linux/arm/v7 三架构镜像，含版本号、主次版本和
+  latest 三个标签。
 
 
-四、常见问题
-------------
+五、常见问题速查
+----------------
 
-- 登录页打不开：确认容器/服务已启动、端口映射正确（示例宿主端口 38787）、
-  防火墙放行；docker logs qemu-manager 查看启动日志。
-- 新建 VM 提示加速器问题：宿主无 /dev/kvm 时会自动用 tcg，属正常降级。
-- 文件已存在不覆盖：/data/state/config.json 与登录凭据只在首次生成，
-  重复部署不会覆盖既有配置（固件路径失效会自动改写，见上文第 5 条）。
-- 更多排障：README.md 第 10 章；端口表：README.md 第 7 章。
+- 登录页打不开：确认服务/容器已启动、端口映射正确（示例宿主端口 38787）、
+  防火墙已放行；看服务日志或 docker logs qemu-manager（compose 可用
+  docker compose logs qemu-manager）。
+- 新建 VM 提示加速器问题：宿主没有 /dev/kvm 或 Docker 容器没权限时会自动
+  用 tcg，属正常降级；想提速按对应章节启用 KVM/HVF。
+- 首次密码在哪里：Docker 在 /data/state/initial-password.txt，Linux 包在
+  data/state/initial-password.txt，macOS 包也在 data/state/initial-password.txt
+  （旧 macOS 包在 ~/Library/Application Support/QemuManager/initial-password.txt）。
+- 文件已存在不覆盖：Docker 的 config.json 与登录凭据只在首次初始化时生成，
+  重复部署/升级不会覆盖既有配置（固件路径失效时会自动改写，见 Docker 第 8
+  条）。便携包升级不会自动保留旧 config.json，请按对应章节手动拷贝。
+- 更多界面操作与安全模型见 README.md；完整验收记录见仓库 docs/acceptance.md。

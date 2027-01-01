@@ -4,9 +4,11 @@
 services:
   qemu-manager:
     image: ghcr.io/fenyue/qemu-manager:latest
+    container_name: qemu-manager
     # build: .
     ports:
-      # 宿主 38787 → 容器 8787；浏览器访问 http://<宿主IP>:38787
+      # 宿主 38787 → 容器 8787（宿主端口可换成任意未占用端口）；
+      # 浏览器访问 http://<宿主IP>:38787，网页/API/noVNC 都走这个端口。
       - "38787:8787"
     volumes:
       # bind 挂载目录属主需为 uid 1000（容器以非 root 运行）：
@@ -15,12 +17,18 @@ services:
       - ./data/vms:/data/vms
       - ./data/isos:/data/isos
       - ./data/utm:/data/utm
-    # Linux 宿主有 KVM 时取消注释启用硬件加速；无 /dev/kvm 时服务自动用
-    # tcg 软件模拟（慢但可用）。macOS/Windows 宿主没有 KVM，保持注释。
+    # Linux 宿主有 KVM 时取消注释启用硬件加速。容器进程是 uid 1000，还要加入
+    # 宿主的 kvm 组才能打开 /dev/kvm：先执行
+    #   getent group kvm | cut -d: -f3
+    # 把下面 group_add 改成该数字（常见 108）。没挂载或打不开 /dev/kvm 时
+    # 服务会自动退回 tcg 软件模拟（慢但可用），不会阻断启动。
     # devices:
     #   - /dev/kvm:/dev/kvm
-    # 局域网扫描发现桥接 VM、或希望 VM 端口直接监听宿主网络时，可改用
-    # host 网络（ports 段失效，服务直接监听宿主 0.0.0.0:8787）：
+    # group_add:
+    #   - "108"
+    # 需要从宿主机直接 SSH 客户机（hostfwd 端口直接落在宿主上）时，可改用
+    # host 网络（仅建议 Linux 宿主；ports 段失效，服务直接监听宿主
+    # 0.0.0.0:8787）。镜像内没有 socket_vmnet，host 网络不能启用桥接模式。
     # network_mode: host
     # 首次登录密码初始化（也可首次启动后在 /data/state/initial-password.txt
     # 查看默认凭据；不要把真实密码提交进本文件）：

@@ -9,6 +9,8 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG VERSION=dev
+ARG COMMIT=dev
+ARG BUILD_DATE=unknown
 
 WORKDIR /src
 
@@ -30,7 +32,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     esac; \
     if [ -z "${GOARM:-}" ]; then unset GOARM; fi; \
     go build -trimpath \
-      -ldflags "-s -w -X main.version=${VERSION}" \
+      -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
       -o /out/qemu-manager ./cmd/qemu-manager
 
 FROM debian:bookworm-slim
@@ -39,7 +41,8 @@ ARG TARGETARCH
 
 # QEMU 用发行版包（官方多架构维护，bookworm 对全部目标架构有构建）：
 # qemu-system-x86 提供 x86_64/i386 模拟器，qemu-system-arm 提供
-# aarch64/arm 模拟器，qemu-utils 提供 qemu-img，iputils-ping 供局域网扫描，
+# aarch64/arm 模拟器，qemu-utils 提供 qemu-img，iputils-ping 供 ARP 探测与
+# 连通性检查（无权限时相关网络发现会降级，不影响启动 VM），
 # ca-certificates 供 HTTPS 外联。EDK2 UEFI 固件按目标架构装对应包（均为
 # arch:all）：amd64 → ovmf（OVMF_CODE_4M/VARS_4M），arm64 → qemu-efi-aarch64
 # （AAVMF_CODE/VARS），arm/v7 → qemu-efi-arm（AAVMF32_CODE/VARS）。每个镜像

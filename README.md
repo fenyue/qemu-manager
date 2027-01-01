@@ -9,7 +9,19 @@
 - 导入是**原地只读引用**：不复制现有磁盘，不修改 `.utm` 里的 `config.plist`。
 - QMP 与串口只绑 loopback；VNC/SSH 默认绑本机私有 IPv4（导入与新建默认开启局域网访问），可在设置里关闭、改为只绑 loopback（不会绑 `0.0.0.0`）。对外只应开放 8787，QEMU 的 VNC/SSH 端口不直接暴露。
 
+## 快速开始
+
+| 方式 | 适合 | 最短步骤 |
+|---|---|---|
+| Docker | Linux 服务器/虚拟机，不想装 QEMU | 按 §14.1 的 `docker run` 命令复制运行；也可看仓库或 Release 包内 `部署说明.txt` |
+| Linux 便携包 | Linux 桌面/服务器 | 解压后 `./start.sh`（宿主机需装 QEMU） |
+| macOS 便携包 | macOS 桌面 | 解压后 `./start.sh`；带 QEMU 包离线可用，通用包在受支持的 macOS（Apple Silicon 14/15/26，Intel 14+）首次启动自动下载 QEMU 10.2.2 |
+
+默认账号 `admin`、端口 `8787`（纯 HTTP），首次密码写在状态目录的 `initial-password.txt` 或由 `QM_PASSWORD` 初始化。每种部署方式的完整步骤、默认密码位置、升级与常见问题见仓库或 Release 包内 `部署说明.txt`；下文是完整的功能、开发与排障说明。
+
 ## 1. 目录与运行落位
+
+> 下面的路径是本机开发/正式环境的示例；下载的便携包和 Docker 部署以 `部署说明.txt` 为准。
 
 | 项 | 路径 |
 |---|---|
@@ -51,20 +63,29 @@ QMP socket 在 `/tmp/qm-<uid>/<vm-id>.sock`，路径短是为了满足 macOS uni
 
 ### 1.1 便携发行目录
 
-`scripts/build-dist.sh` 生成六个平台的压缩包（darwin/linux/windows × arm64/amd64），解压后结构：
+本地 `scripts/build-dist.sh` 生成六个平台的压缩包（darwin/linux/windows × arm64/amd64），顶层目录为 `qemu-manager-<goos>-<goarch>/`（zip 同名），目录内结构：
 
 ```
-qemu-manager/                 # 发行目录
+qemu-manager-<goos>-<goarch>/ # 发行目录
   qemu-manager(.exe)          # 单二进制
   config.json                 # 便携配置（相对路径，指向 data/ 与 drivers/）
   config.example.json
-  start.sh / start.cmd        # 启动脚本；有 config.json 时自动带上
-  drivers/                    # 9000c/9000x 内核、initrd、profiles、SHA256SUMS
+  start.sh / start.cmd        # 启动脚本（macOS/Linux 用 start.sh，Windows 用 start.cmd）
+  README.md                   # 本文件
+  部署说明.txt                 # Linux/macOS 附带：部署方式快速上手、升级与常见问题
+  enable-bridged-network.sh   # 仅 macOS：安装 socket_vmnet 桥接服务（可选）
+  drivers/                    # 9000c/9000x profiles、说明与 SHA256SUMS（本机先运行 fetch 脚本才含内核/initrd）
   data/                       # 首次运行自动创建：state/ vms/ utm/
   isos/                       # 放 ISO 的默认目录
 ```
 
-GitHub Releases 的 Linux 与 macOS 便携包由 `.github/workflows/release.yml` 在 GitHub Actions 上在线构建：Linux 产出 `qemu-manager-<版本>-linux-amd64.tar.gz` 与 `qemu-manager-<版本>-linux-arm64.tar.gz`（同一个 `qemu-manager/` 目录结构）；macOS 产出 `qemu-manager-<版本>-macos-universal.tar.gz`（arm64 + x86_64 通用二进制）与 `qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz`（内置 QEMU 10.2.2 离线目录、start.sh、README、部署说明与桥接脚本），各带 `.sha256`。推送 `v*` 标签会自动跑 gofmt/vet/test、创建对应 Release 并把全部资产挂载上去；已有标签可在 Actions 里用 workflow_dispatch 补挂。
+GitHub Releases 的便携包由 `.github/workflows/release.yml` 在 GitHub Actions 上在线构建，两个平台目录结构统一为 `qemu-manager/`：
+
+- Linux：`qemu-manager-<版本>-linux-amd64.tar.gz`、`qemu-manager-<版本>-linux-arm64.tar.gz`，含二进制、`start.sh`、`config.json`、`config.example.json`、`README.md`、`部署说明.txt` 与 `drivers/`（profiles/说明）。
+- macOS：`qemu-manager-<版本>-macos-universal.tar.gz`（arm64 + x86_64 通用二进制，不含 QEMU，在受支持的 macOS 上首次运行自动下载 10.2.2：Apple Silicon 为 macOS 14/15/26，Intel 为 macOS 14 及以上；其他版本需自备 QEMU 并在 config.json 指定 `qemu_bin`）与 `qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz`（仅 Apple Silicon，内置 QEMU 10.2.2 离线目录 `qemu/`）；两者都含 `start.sh`、`config.json`、`config.example.json`、`README.md`、`部署说明.txt`、`enable-bridged-network.sh` 与 `drivers/`（profiles/说明）。
+- 每个包都附 `.sha256` 校验文件。推送 `v*` 标签会自动跑 gofmt/vet/test、创建对应 Release 并把全部 10 个资产挂载上去；已有标签可在 Actions 里用 workflow_dispatch 补挂。
+
+**关于 9000 机型驱动**：9000C/9000X 的预编译内核与 initrd 共约 150 MB，按 `drivers/.gitignore` 不进入公共仓库，所以 GitHub Release 的便携包和 Docker 镜像都不含内核文件：便携包里的 `drivers/` 只带 `profiles/`、`SHA256SUMS` 与 `drivers/README.md`，Docker 镜像则连 `drivers/` 都没有。使用便携包时把这四个文件按 `drivers/README.md` 的路径放入 `drivers/` 后即可使用（缺文件时机型下拉会标注不可用并拒绝创建）；本地先运行 `scripts/fetch-9000-drivers.sh` 再 `scripts/build-dist.sh` 生成的 zip 才包含内核。Docker 镜像如需 9000 机型，可把准备好的 `drivers/` 只读挂载到容器 `/app/drivers`（或设 `QM_DRIVERS_DIR` 指向挂载目录）。
 
 - 配置查找顺序：`--config` → 可执行文件同目录 `config.json` → 状态目录 `config.json`；优先级 **命令行 > 环境变量 > config.json > 平台默认**。
 - 配置里的相对路径按 config.json 所在目录解析，所以整个目录可以整体拷走。
@@ -79,10 +100,11 @@ GitHub Releases 的 Linux 与 macOS 便携包由 `.github/workflows/release.yml`
   ```
 
   打包后的 `qemu/bin/qemu-system-*` 不依赖 `/opt/homebrew` 绝对路径（`otool -L` 验证为 0 个绝对依赖），可随发行目录一起复制。
-- **管理器自带 QEMU**：macOS 首次运行 `serve` 时，若可执行文件旁没有 `qemu/bin/qemu-system-<arch>`（或版本不是固定的 10.2.2），会自动把固定版本 **QEMU 10.2.2**（Homebrew bottle，下载后校验 SHA256）装到 `qemu/`，并把 `qemu_bin`/`qemu_img` 指向那里；之后启动的虚拟机都用这份 QEMU。首次启动会同步等待下载完成（几分钟），期间 Web 服务尚未监听；后续启动不再等待。版本故意不跟最新：QEMU 11.x 的 HVF 会无条件 `hv_vm_unmap`，在 SIP/AMFI 被放宽的机器上会被内核直接 SIGKILL（`EXC_GUARD`）。
+- **管理器自带 QEMU**：macOS 首次运行 `serve` 时，若可执行文件旁没有 `qemu/bin/qemu-system-<arch>`（或版本不是固定的 10.2.2），会自动把固定版本 **QEMU 10.2.2**（Homebrew bottle，下载后校验 SHA256）装到 `qemu/`，并把 `qemu_bin`/`qemu_img` 指向那里；之后启动的虚拟机都用这份 QEMU。首次启动会同步等待下载完成（几分钟），期间 Web 服务尚未监听；后续启动不再等待。自动下载受 macOS 版本限制：Apple Silicon 仅 macOS 14/15/26（Darwin 23/24/25），Intel 为 macOS 14 及以上；其他版本 `install-qemu --auto` 会报“没有适用的固定包”，需自行安装 QEMU 并指定 `qemu_bin` 或使用 Apple Silicon 带 QEMU 离线包。版本故意不跟最新：QEMU 11.x 的 HVF 会无条件 `hv_vm_unmap`，在 SIP/AMFI 被放宽的机器上会被内核直接 SIGKILL（`EXC_GUARD`）。
 - `install-qemu --auto` 手动触发同一流程，与 `--from`/`--url` 互斥；只复制宿主架构的 `qemu-system-*` 和 `qemu-img`，`qemu/` 通常几百 MB。重签名会保留 `com.apple.security.hypervisor`（HVF 必需）。
-- 自动下载会复用目标机器上已有的 Homebrew 依赖库（capstone、gnutls 等）。**完全没有 Homebrew/QEMU 的机器**建议直接复制发行包里的 `qemu/` 目录：本仓库交付的离线包解压后约 374 MB，不再需要网络或 Homebrew。
+- 自动下载会复用目标机器上已有的 Homebrew 依赖库（capstone、gnutls 等）。**完全没有 Homebrew/QEMU 的机器**建议直接下载带 QEMU 的离线包（`macos-arm64-with-qemu`）：解压后约 390 MB，不再需要网络或 Homebrew。
 - 自动下载失败（没网、没有 Homebrew、系统版本没有对应 bottle、版本不符且重装失败）只打印告警，服务继续用现有 QEMU（系统 QEMU 或 `qemu/` 里的旧版本），不会阻断启动。
+- **慢盘/外置盘冷启动探测失败不会触发重装**：`qemuVersionLine` 的超时是 15 秒；超时或执行失败只记一条“无法确认版本，继续使用现有文件”的告警，不会误判成版本不符去联网下载（只有探测成功且版本确实不符才重装）。
 - **切回系统 QEMU**：在 `config.json` 写 `"qemu_bin": "/opt/homebrew/bin/qemu-system-aarch64"`（或设 `QM_QEMU_BIN`/`--qemu-bin`）即视为显式配置，自动安装不再接管，日志会提示“管理器自带 QEMU 未启用”；也可用 `"auto_install_qemu": false`、`QM_AUTO_QEMU=false` 或 `--no-auto-qemu` 只关闭自动下载。
 - `start.sh` / `start.cmd` 只是 `serve` 的薄封装：没有 config.json 也能启动；传参追加在末尾，可临时覆盖。
 
@@ -161,7 +183,7 @@ launchctl bootout gui/$(id -u)/com.qemumanager.app
 
 LaunchAgent 关键字段：`RunAtLoad=true`、`KeepAlive=true`、`ThrottleInterval=10`、`AbandonProcessGroup=true`（配合 QEMU `Setpgid`，管理器重启不连带杀死 VM）、`PATH` 含 `/opt/homebrew/bin`。日志固定在 `~/Library/Logs`，不写 `/Volumes`。
 
-**首次由 LaunchAgent 启动必须授予“可移除宗卷”权限**：macOS 会在第一次启动 VM 时弹出“qemu-manager 想访问可移除宗卷上的文件”，点“允许”。未授权时 QEMU 的 `open()` 会被系统挂起，表现为启动请求约 10 秒后返回 `qemu_start_failed`/“QMP 未就绪”，而 `run/<id>/qemu.log` 里没有 QEMU 报错——这不是 QEMU 或磁盘故障。授权记录与二进制绑定；替换 `apps/tools/qemu-manager/bin/qemu-manager` 后若再次弹窗，重新允许即可。也可以在“系统设置 → 隐私与安全性 → 完全磁盘访问”里把该二进制加入。
+**首次由 LaunchAgent 或便携包启动必须授予“可移除宗卷”权限**：macOS 会在第一次启动 VM 或读取外置磁盘时弹出“qemu-manager 想访问可移除宗卷上的文件”，点“允许”。未授权时 QEMU 的 `open()` 会被系统挂起，表现为启动请求约 10 秒后返回 `qemu_start_failed`/“QMP 未就绪”，而 `run/<id>/qemu.log` 里没有 QEMU 报错——这不是 QEMU 或磁盘故障。授权记录与二进制签名/路径绑定；替换部署目录里的 `qemu-manager`（例如 `~/apps/qemumanager/bin/qemu-manager`）后若再次弹窗，重新允许即可。也可以在“系统设置 → 隐私与安全性 → 完全磁盘访问”里把该二进制加入。便携包从浏览器下载带隔离属性的，若提示“无法验证开发者”，在解压目录执行 `xattr -dr com.apple.quarantine .` 后再运行。
 
 ## 4. 扫描并导入虚拟机
 
@@ -225,7 +247,7 @@ stat -f '%m %z %N' '/Volumes/data/utm/2403-5902.utm/config.plist'
 - 单端口外部访问：纯 HTTP + 登录密码 + cookie 会话，回环访问免登录，无需证书。
 - HVF、KVM、WHPX 与 TCG（按平台自动选择；UTM 的 `Hypervisor=false` 仍用 TCG）。
 - macOS/Linux/Windows 三平台源码与交叉编译；Linux/Windows 的“显示”直接打开内置 noVNC。
-- 机型 profile：9000C（NVMe/麒麟 2403）与 9000X（virtio/UOS 1070），预编译内核/initrd 随发行包携带。
+- 机型 profile：9000C（NVMe/麒麟 2403）与 9000X（virtio/UOS 1070）的 profile 随发行包提供；对应预编译内核/initrd 因体积与许可不随公共 Release 包分发（见 §1.1 与 `drivers/README.md`，缺文件时下拉会标注不可用并拒绝创建）。
 - 任意目录扫描：`*.utm` 与便携 `vm.json`。
 - 远程 VMware 虚拟机（Windows 主机，经 SSH 接入）：同步列表、启动/停止/重启、运行状态与磁盘占用（每 30 秒后台刷新），详见下文「远程 VMware 主机（Windows）」。
 - 多 VM 并发、端口统一分配、磁盘占用检测、UTM 运行中同盘启动拒绝。
@@ -365,7 +387,7 @@ QM_PASSWORD='建议至少8位的密码' ./bin/qemu-manager serve --listen 0.0.0.
 | 启动报 `vm_blocked` | 查看 `blocked_reasons`：Windows11 需要 TPM/GL；首版不支持。 |
 | 启动报 `vars_missing`/`kernel_missing`/`disk_missing` | 对应文件被移动或删除；检查导入路径是否仍挂载。 |
 | `efi_vars.fd` 疑似异常 | UTM 的 vars 常是 **qcow2（64 MiB 虚拟）**；管理器用 `qemu-img info -U` 探测并显式传 `format=qcow2`，不要手工当 raw 处理。 |
-| centos8.5/kylin 很慢 | 这些 VM 是 TCG（`QEMU.Hypervisor=false`），不是 HVF；属预期。 |
+| 虚拟机很慢 | 详情页确认加速器：`tcg` 是软件模拟（例如 macOS 上 UTM 设为 `Hypervisor=false`，或 Docker 没挂 /dev/kvm、Linux 宿主没有 KVM）。要提速按平台改用 HVF/KVM/WHPX（见设置与 §14 Docker）。 |
 | X11 客户机分辨率只有一种 | 客户机只暴露首选分辨率；在设置里改 `xres/yres` 后重启生效。 |
 | 8787 被占用 | 先停前台 `serve`；`lsof -nP -iTCP:8787 -sTCP:LISTEN`。 |
 | LaunchAgent 反复重启 | 看 `~/Library/Logs/qemu-manager.err`；常见原因是端口占用或状态目录权限。 |
@@ -409,7 +431,7 @@ qemu-manager version
 
 ## 12. 性能与资源
 
-- 加速器按平台自动选：macOS `hvf`、Linux `/dev/kvm` 存在时 `kvm`、Windows `whpx`；都没有才退回 `tcg,thread=multi`。新建 VM 会写入实际加速器，设置里可改。
+- 加速器按平台自动选：macOS `hvf`、Linux `/dev/kvm` 存在且可读写时 `kvm`（打不开则退回 `tcg`）、Windows `whpx`；都没有才退回 `tcg,thread=multi`。新建 VM 会写入实际加速器，设置里可改。
 - QEMU 固定 `-nodefaults -no-user-config -display none`，只生成显式设备；不加载用户级 QEMU 配置，减少启动解析与默认设备。
 - qcow2 数据盘带 `discard=unmap`，客户机 fstrim 能回收空洞；`detect-zeroes=unmap` 保持稀疏但会略增写入 CPU，可按需在高级设置去掉（当前默认保留）。
 - 9000 机型用 `virt,highmem=on` + virtio/NVMe，避免 e1000e 在 TCG 下的高额 MMIO 模拟；9000X 默认 virtio 磁盘与 e1000e 是上游脚本实测组合。
@@ -431,9 +453,9 @@ bash -n scripts/*.sh
 ./scripts/build-dist.sh             # 六个平台便携包（dist/*.zip）
 ```
 
-`scripts/build-dist.sh` 设置 `BUNDLE_HOST_QEMU=1` 时会给宿主平台包内置一份可搬迁 QEMU（约 374 MB）；macOS 宿主走 `install-qemu --auto`，固定打包 10.2.2 而不是开发机 Homebrew 里的版本；否则解压后运行 `install-qemu`。
+`scripts/build-dist.sh` 设置 `BUNDLE_HOST_QEMU=1` 时会给宿主平台包内置一份可搬迁 QEMU（解压后约 390 MB）；macOS 宿主走 `install-qemu --auto`，固定打包 10.2.2 而不是开发机 Homebrew 里的版本；否则解压后运行 `install-qemu`。
 
-发布自动化：推送 `v*` 标签（或手动 workflow_dispatch 指定已有标签）后，`.github/workflows/release.yml` 自动完成 gofmt/vet/test、创建对应 GitHub Release，并在 ubuntu 上构建 `linux/amd64`、`linux/arm64` 便携包、在 macos-latest 上构建 macOS 全资产（`qemu-manager-<版本>-macos-universal.tar.gz`、`qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz`、`qemu-10.2.2-darwin-arm64.zip` 及各自 `.sha256`），全部挂载到该 Release（同名资产覆盖）与 workflow artifacts，不再手工上传；同时 `.github/workflows/docker.yml` 自动构建推送 `linux/amd64`、`linux/arm64`、`linux/arm/v7` 三架构 GHCR 镜像。
+发布自动化：推送 `v*` 标签（或手动 workflow_dispatch 指定已有标签）后，`.github/workflows/release.yml` 自动完成 gofmt/vet/test、创建对应 GitHub Release，并在 ubuntu 上构建 `linux/amd64`、`linux/arm64` 便携包、在 macos-latest 上构建 macOS 全资产（`qemu-manager-<版本>-macos-universal.tar.gz`、`qemu-manager-<版本>-macos-arm64-with-qemu.tar.gz`、`qemu-10.2.2-darwin-arm64.zip` 及各自 `.sha256`），全部挂载到该 Release（同名资产覆盖）与 workflow artifacts，不再手工上传；便携包目录结构与随包文档见 §1.1。同时 `.github/workflows/docker.yml` 自动构建推送 `linux/amd64`、`linux/arm64`、`linux/arm/v7` 三架构 GHCR 镜像：标签 `v*` 推送版本号、主次版本、`latest`，手动在分支上 dispatch 只推送 `dev` 标签（不会覆盖 `latest`），并把版本号、commit、构建时间写入镜像内 `qemu-manager version` 输出。
 
 完整端到端验收（UTM 手动停止/恢复、导入、启停、改内存、新建/删除、hash 不变、LaunchAgent）见 `docs/acceptance.md`（设计与实施拆分在 `docs/design.md`、`docs/plan.md`）。编码阶段不会真实执行 `install-service`/`uninstall-service`，也不会启动 QEMU。
 
@@ -441,14 +463,14 @@ bash -n scripts/*.sh
 
 ## 14. Docker 部署
 
-镜像：`ghcr.io/fenyue/qemu-manager:latest`，多架构 `linux/amd64`、`linux/arm64`、`linux/arm/v7`，由 `.github/workflows/docker.yml` 在推 `v*` 标签（或手动 dispatch）时构建推送 GHCR。运行层 `debian:bookworm-slim` 自带发行版 QEMU（qemu-system-x86/arm、qemu-utils、iputils-ping）与对应架构的 EDK2 UEFI 固件，宿主机无需安装 QEMU。仓库根另有 `docker-compose.yml` 示例。
+镜像：`ghcr.io/fenyue/qemu-manager:latest`（同时有版本号如 `0.2.9` 和 `0.2` 标签），多架构 `linux/amd64`、`linux/arm64`、`linux/arm/v7`，由 `.github/workflows/docker.yml` 在推 `v*` 标签（或手动 dispatch）时构建推送 GHCR；在分支上手动 dispatch 只推 `dev` 标签，不会覆盖 `latest`。运行层 `debian:bookworm-slim` 自带发行版 QEMU 7.2（qemu-system-x86/arm、qemu-utils）、iputils-ping 与对应架构的 EDK2 UEFI 固件，宿主机无需安装 QEMU；镜像内不含 9000 机型 profiles 与内核（需要时可把准备好的 `drivers/` 只读挂载到 `/app/drivers` 或设 `QM_DRIVERS_DIR`）。仓库根另有 `docker-compose.yml` 示例；随包 `部署说明.txt` 第一章有同样可复制的步骤和常见问题。
 
 ### 14.1 docker run 启动
 
 ```bash
 mkdir -p data/state data/vms data/isos data/utm
 sudo chown -R 1000:1000 data   # 容器以 uid 1000 运行，bind 挂载目录需可写
-docker run -d --name qemu-manager \
+docker run -d --name qemu-manager --restart unless-stopped \
   -p 38787:8787 \
   -v "$PWD/data/state:/data/state" \
   -v "$PWD/data/vms:/data/vms" \
@@ -459,7 +481,22 @@ docker run -d --name qemu-manager \
 # 浏览器访问 http://<宿主IP>:38787
 ```
 
-Linux 宿主机有 `/dev/kvm` 时可加 `--device /dev/kvm` 启用硬件加速；没有也能跑，程序自动退回 `tcg` 软件模拟（慢但可用）。macOS/Windows 宿主没有 KVM，始终 tcg。
+Linux 宿主机有 `/dev/kvm` 时可启用硬件加速；容器进程是 uid 1000，必须同时加入宿主 kvm 组才能打开设备。把下面命令替换上面的 `docker run`（先查好 KVM 组号）：
+
+```bash
+KVM_GID="$(getent group kvm | cut -d: -f3)"   # 常见是 108
+docker run -d --name qemu-manager --restart unless-stopped \
+  -p 38787:8787 \
+  -v "$PWD/data/state:/data/state" \
+  -v "$PWD/data/vms:/data/vms" \
+  -v "$PWD/data/isos:/data/isos" \
+  -v "$PWD/data/utm:/data/utm" \
+  --device /dev/kvm --group-add "$KVM_GID" \
+  -e QM_PASSWORD='建议至少8位的密码' \
+  ghcr.io/fenyue/qemu-manager:latest
+```
+
+没有 `/dev/kvm` 或打不开设备（权限不足）时，新建虚拟机会自动使用 `tcg` 软件模拟（慢但可用）；已有虚拟机若加速器写的是 kvm，仍需设备可用。macOS/Windows 宿主没有 KVM，始终 tcg。
 
 ### 14.2 docker compose 启动
 
@@ -468,7 +505,7 @@ mkdir -p data/state data/vms data/isos data/utm && sudo chown -R 1000:1000 data
 docker compose up -d
 ```
 
-compose 示例含：卷挂载、`/dev/kvm`（注释模板）、`network_mode: host`（注释模板）、`QM_PASSWORD`（注释模板）、`restart: unless-stopped`；把 `image` 行换成 `build: .` 即本地构建。
+compose 示例含：卷挂载、`/dev/kvm` 与 `group_add`（注释模板，GID 用 `getent group kvm | cut -d: -f3` 查）、`network_mode: host`（注释模板，Linux 宿主）、`QM_PASSWORD`（注释模板）、`restart: unless-stopped`；把 `image` 行换成 `build: .` 即本地构建。升级：`docker compose pull && docker compose up -d`（或 docker pull 后用原参数重建容器），数据都在挂载目录里不受影响。
 
 ### 14.3 卷清单与首次配置
 
@@ -483,14 +520,29 @@ compose 示例含：卷挂载、`/dev/kvm`（注释模板）、`network_mode: ho
 
 首次登录账号默认 `admin`。推荐用 `QM_PASSWORD` 环境变量初始化密码；不设则按裸机逻辑在 `/data/state/initial-password.txt` 写入默认凭据（0600）——首次登录后立即改密并删除该文件。
 
-### 14.4 host 网络
+### 14.4 host 网络与客户机端口
 
-`network_mode: host` 跳过端口映射，服务直接监听宿主 `0.0.0.0:8787`。设置页现在管理的是 SSH 主机列表（多台客户机的 IP 与凭据），不再提供网段扫描配置；桥接客户机的 IP 优先由 qemu-guest-agent 上报，未装 agent 时由宿主机 ARP 表按 MAC 解析（详见上文“客户机 IP”），NAT 客户机（10.0.2.x 虚拟网段）不进宿主 ARP 表，改由 QEMU 用户网络侧探测。
+默认端口映射只需要一个 `38787→8787`：网页、API、noVNC 网页控制台都走它，客户机自己的 VNC/SSH/串口端口留在容器网络内。如果要从宿主机直接 SSH 客户机（hostfwd 端口直接落在宿主上），Linux 宿主可改用 `network_mode: host`：跳过端口映射，服务直接监听宿主 `0.0.0.0:8787`，hostfwd 端口也直接开在宿主网络上；macOS/Windows 的 Docker Desktop 的 host 网络语义不同，不建议。设置页现在管理的是 SSH 主机列表（多台客户机的 IP 与凭据），不再提供网段扫描配置；桥接客户机的 IP 优先由 qemu-guest-agent 上报，未装 agent 时由宿主机 ARP 表按 MAC 解析（详见上文“客户机 IP”），NAT 客户机（10.0.2.x 虚拟网段）不进宿主 ARP 表，改由 QEMU 用户网络侧探测。
 
 ### 14.5 安全边界（重要）
 
-- **容器内删除功能不可用，属预期行为**：删除 VM 要求「TCP 回环来源 + Host 为 localhost + 本机管理口令」双重门（回环安全边界，无豁免开关）。容器里 Web 请求经端口映射/网桥进入，来源不再是回环，`DELETE /api/vms/{id}` 一律 403 `delete_forbidden`。需要删除 VM 时在宿主机用二进制部署的管理面操作。
-- **禁止把 5910-5999（VNC）与 2200-2299（SSH）映射到公网**：VNC 无密码，外部访问必须且只经 8787 的 noVNC 代理（有登录会话与写 token 保护）。同理不要映射 4400-4499（串口）。
+- **容器内删除功能（默认端口映射下）不可用，属预期行为**：删除 VM 要求「TCP 回环来源 + Host 为 localhost + 本机管理口令」多重门（回环安全边界，无豁免开关）。默认端口映射下 Web 请求经网桥进入，来源不是回环，`DELETE /api/vms/{id}` 一律 403 `delete_forbidden`。需要删除时按下面步骤操作（Linux 宿主，数据卷不变）：
+- **禁止把 5910-5999（VNC）与 4400-4499（串口）映射到公网**：VNC 无密码，外部访问必须且只经 8787 的 noVNC 代理（有登录会话与写 token 保护）。SSH 端口转发（2200-2299）也只在可信局域网内按需映射，不要把 2200-2299 暴露到公网；默认单端口方案不需要映射它们。
+
+删除虚拟机步骤：
+
+```bash
+docker rm -f qemu-manager
+docker run -d --name qemu-manager --network host --restart unless-stopped \
+  -v "$PWD/data/state:/data/state" \
+  -v "$PWD/data/vms:/data/vms" \
+  -v "$PWD/data/isos:/data/isos" \
+  -v "$PWD/data/utm:/data/utm" \
+  ghcr.io/fenyue/qemu-manager:latest
+docker exec qemu-manager /app/qemu-manager local-token --data /data/state
+```
+
+在宿主机浏览器打开 `http://127.0.0.1:8787`，删除弹窗里填入上一步打印的口令；删完可用原来的端口映射参数重新启动容器。只有从宿主机本机用 `127.0.0.1` 访问并带该口令时才按回环规则放行。
 - 设置页的「测试连接」（SSH 凭据校验）当前**不校验主机密钥**（实现用 `ssh.InsecureIgnoreHostKey`，防不了中间人）：建议仅在可信局域网使用；后续可加 known_hosts 校验。
 - **SSH 凭据加密边界**：SSH 主机的密码/私钥/口令以 AES-256-GCM 加密存放在 `/data/state/settings.json`（0600），加密密钥为同目录同卷的 `/data/state/settings.key`（32 字节随机，0600）。这是静态存储保护（防明文落盘与备份泄漏）：备份或迁移 Docker 卷时 `settings.json` 与 `settings.key` 必须同时带走，缺 key 时旧密文无法解密（按未配置凭据处理）；不防同一系统用户下的进程读取（它们本来就能读状态目录与密钥文件）。
 - 8787 是纯 HTTP：只暴露在可信局域网；需要公网加密请前置反向代理终止 HTTPS。
@@ -503,4 +555,4 @@ compose 示例含：卷挂载、`/dev/kvm`（注释模板）、`network_mode: ho
 | linux/arm64 | aarch64/arm | AAVMF（`/usr/share/AAVMF/AAVMF_CODE.fd`） |
 | linux/arm/v7 | arm/aarch64 | AAVMF32（`/usr/share/AAVMF/AAVMF32_CODE.fd`，来自 qemu-efi-arm） |
 
-每个镜像只带本架构客户机固件：arm 镜像里 x86 客户机仍可用 BIOS 启动（qemu-system-x86 已装），但 x86 UEFI 启动不可用（未装 ovmf）；跨架构 TCG 模拟本身也极慢，一般不要这样用。arm/v7 的固件包 qemu-efi-arm 为 Debian arch:all 包，提供 AAVMF32 固件，arm/v7 的 UEFI 客户机不受限。
+每个镜像只带本架构客户机固件：arm 镜像里 x86 客户机仍可用 BIOS 启动（qemu-system-x86 已装），但 x86 UEFI 启动不可用（未装 ovmf）；跨架构 TCG 模拟本身也极慢，一般不要这样用。arm/v7 的固件包 qemu-efi-arm 为 Debian arch:all 包，提供 AAVMF32 固件，arm/v7 的 UEFI 客户机不受限。容器内没有 9000C/9000X 的 profiles 与内核；需要时把准备好的 `drivers/`（含 `profiles/` 与四个内核/initrd，见 `drivers/README.md`）只读挂载到 `/app/drivers`，或设 `QM_DRIVERS_DIR=/data/drivers` 并挂载到该路径。

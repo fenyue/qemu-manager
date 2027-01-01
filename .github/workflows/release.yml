@@ -123,9 +123,12 @@ jobs:
           cp config.example.json "$OUT/config.json"
           cp start.sh "$OUT/start.sh"
           chmod +x "$OUT/start.sh" "$OUT/qemu-manager"
-          cp start.cmd "$OUT/start.cmd"
           cp README.md "$OUT/README.md"
-          if [ -d drivers ]; then cp -R drivers "$OUT/drivers"; fi
+          cp 部署说明.txt "$OUT/部署说明.txt"
+          if [ -d drivers ]; then
+            cp -R drivers "$OUT/drivers"
+            rm -f "$OUT/drivers/.gitignore"
+          fi
       - name: Package and checksum
         id: package
         shell: bash
@@ -215,10 +218,22 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
-          mkdir -p stage/universal
-          cp stage/bin/qemu-manager-universal stage/universal/qemu-manager
-          chmod +x stage/universal/qemu-manager
-          tar -C stage/universal -czf "qemu-manager-${VERSION}-macos-universal.tar.gz" qemu-manager
+          OUT=stage/qemu-manager
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          cp stage/bin/qemu-manager-universal "$OUT/qemu-manager"
+          cp start.sh "$OUT/start.sh"
+          cp README.md "$OUT/README.md"
+          cp 部署说明.txt "$OUT/部署说明.txt"
+          cp config.example.json "$OUT/config.example.json"
+          cp config.example.json "$OUT/config.json"
+          cp scripts/enable-bridged-network.sh "$OUT/enable-bridged-network.sh"
+          chmod +x "$OUT/qemu-manager" "$OUT/start.sh" "$OUT/enable-bridged-network.sh"
+          if [ -d drivers ]; then
+            cp -R drivers "$OUT/drivers"
+            rm -f "$OUT/drivers/.gitignore"
+          fi
+          tar -C stage -czf "qemu-manager-${VERSION}-macos-universal.tar.gz" qemu-manager
           shasum -a 256 "qemu-manager-${VERSION}-macos-universal.tar.gz" \
             > "qemu-manager-${VERSION}-macos-universal.tar.gz.sha256"
           ls -l "qemu-manager-${VERSION}-macos-universal.tar.gz" \
@@ -235,7 +250,8 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
-          OUT=stage/qemu-manager-darwin-arm64
+          OUT=stage/qemu-manager
+          rm -rf "$OUT"
           mkdir -p "$OUT"
           cp stage/bin/qemu-manager-darwin-arm64 "$OUT/qemu-manager"
           codesign --force --sign - --identifier com.qemumanager.app "$OUT/qemu-manager"
@@ -244,12 +260,18 @@ jobs:
           cp start.sh "$OUT/start.sh"
           cp README.md "$OUT/README.md"
           cp 部署说明.txt "$OUT/部署说明.txt"
+          cp config.example.json "$OUT/config.example.json"
+          cp config.example.json "$OUT/config.json"
           cp scripts/enable-bridged-network.sh "$OUT/enable-bridged-network.sh"
+          if [ -d drivers ]; then
+            cp -R drivers "$OUT/drivers"
+            rm -f "$OUT/drivers/.gitignore"
+          fi
           chmod +x "$OUT/start.sh" "$OUT/enable-bridged-network.sh" "$OUT/qemu-manager"
           chmod +x "$OUT/qemu/bin/"*
           test -x "$OUT/qemu/bin/qemu-system-aarch64"
           test -f "$OUT/qemu/bin/qemu-img"
-          tar -C stage -czf "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" qemu-manager-darwin-arm64
+          tar -C stage -czf "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" qemu-manager
           shasum -a 256 "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" \
             > "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz.sha256"
           ls -l "qemu-manager-${VERSION}-macos-arm64-with-qemu.tar.gz" \

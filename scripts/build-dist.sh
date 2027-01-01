@@ -37,12 +37,23 @@ for target in "${targets[@]}"; do
 
     cp "$ROOT/config.example.json" "$stage/config.example.json"
     cp "$ROOT/config.example.json" "$stage/config.json"
-    cp "$ROOT/start.sh" "$stage/start.sh"
-    cp "$ROOT/start.cmd" "$stage/start.cmd"
-    chmod +x "$stage/start.sh"
+    if [[ "$goos" == "windows" ]]; then
+        cp "$ROOT/start.cmd" "$stage/start.cmd"
+    else
+        cp "$ROOT/start.sh" "$stage/start.sh"
+        chmod +x "$stage/start.sh"
+    fi
     cp "$ROOT/README.md" "$stage/README.md"
+    if [[ "$goos" != "windows" ]]; then
+        cp "$ROOT/部署说明.txt" "$stage/部署说明.txt"
+    fi
+    if [[ "$goos" == "darwin" && -f "$ROOT/scripts/enable-bridged-network.sh" ]]; then
+        cp "$ROOT/scripts/enable-bridged-network.sh" "$stage/enable-bridged-network.sh"
+        chmod +x "$stage/enable-bridged-network.sh"
+    fi
     if [[ -d "$ROOT/drivers" ]]; then
         cp -R "$ROOT/drivers" "$stage/drivers"
+        rm -f "$stage/drivers/.gitignore" "$stage/drivers/.DS_Store"
     fi
     if [[ -d "$ROOT/licenses" ]]; then
         cp -R "$ROOT/licenses" "$stage/licenses"
@@ -63,7 +74,7 @@ for target in "${targets[@]}"; do
         fi
     fi
 
-    (cd "$DIST" && zip -qr "$name.zip" "$name")
+    go run "$ROOT/scripts/zipdir.go" "$stage" "$DIST/$name.zip"
     echo "    $DIST/$name.zip"
 done
 
